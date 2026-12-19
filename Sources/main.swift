@@ -90,24 +90,148 @@ struct UsageResponse: Decodable {
     }
 }
 
-enum UsageError: LocalizedError {
+/// 错误只保存原因，文案在渲染时按当前语言生成，切换语言后已显示的错误也会跟着变
+enum UsageError: Error {
     case keychainUnavailable(Int32)
     case credentialsMalformed
     case tokenExpired
     case http(Int)
-    case network(String)
+    case network(String?)   // nil 表示没有 HTTP 响应
     case decode(String)
+}
 
-    var errorDescription: String? {
-        switch self {
-        case .keychainUnavailable(let code): return "读不到 Claude Code 登录信息（security 退出码 \(code)），先在终端运行 claude 登录"
-        case .credentialsMalformed: return "钥匙串里的登录信息格式不认识"
-        case .tokenExpired: return "token 已过期：在终端随便跑一次 claude 即可自动刷新"
-        case .http(let code) where code == 401: return "认证失败（401）：在终端跑一次 claude 刷新登录"
-        case .http(let code) where code == 429: return "请求太频繁（429），稍后自动重试"
-        case .http(let code): return "接口返回 HTTP \(code)"
-        case .network(let msg): return "网络错误：\(msg)"
-        case .decode(let msg): return "返回格式变了，解析失败：\(msg)"
+// MARK: - 界面语言
+
+/// 用户在面板里选的语言；存进 UserDefaults
+enum LanguagePreference: String, CaseIterable, Identifiable {
+    case system, zh, en
+    var id: String { rawValue }
+}
+
+/// 实际用于渲染的语言
+enum Lang {
+    case zh, en
+
+    /// 系统首选语言是中文（简/繁任意地区）就用中文，其余一律英文
+    static func fromSystem() -> Lang {
+        guard let first = Locale.preferredLanguages.first else { return .en }
+        return first.lowercased().hasPrefix("zh") ? .zh : .en
+    }
+}
+
+final class LanguageSettings: ObservableObject {
+    static let defaultsKey = "languagePreference"
+
+    @Published var preference: LanguagePreference {
+        didSet {
+            UserDefaults.standard.set(preference.rawValue, forKey: Self.defaultsKey)
+            onChange?()
+        }
+    }
+    var onChange: (() -> Void)?
+    private var localeObserver: NSObjectProtocol?
+
+    init() {
+        // 存储值不认识（手改、旧版本等）时回落到跟随系统
+        let stored = UserDefaults.standard.string(forKey: Self.defaultsKey)
+        preference = stored.flatMap(LanguagePreference.init(rawValue:)) ?? .system
+        // 系统语言/地区变化时，“跟随系统”模式需要重绘
+        localeObserver = NotificationCenter.default.addObserver(
+            forName: NSLocale.currentLocaleDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self = self, self.preference == .system else { return }
+            self.objectWillChange.send()
+            self.onChange?()
+        }
+    }
+
+    deinit {
+        if let observer = localeObserver { NotificationCenter.default.removeObserver(observer) }
+    }
+
+    var lang: Lang {
+        switch preference {
+        case .system: return Lang.fromSystem()
+        case .zh: return .zh
+        case .en: return .en
+        }
+    }
+
+    var strings: Strings { Strings(lang: lang) }
+}
+
+/// 全部界面文案。中英成对写在一起，新增文案时不容易漏翻
+struct Strings {
+    let lang: Lang
+
+    private func t(_ zh: String, _ en: String) -> String { lang == .zh ? zh : en }
+
+    var appTitle: String { t("Claude 用量", "Claude Usage") }
+    var refreshHelp: String { t("立即刷新（⌘R）", "Refresh now (⌘R)") }
+    var fiveHourSession: String { t("5 小时会话", "5-hour session") }
+    var weekAllModels: String { t("本周 · 全部模型", "This week · All models") }
+    var weekOpus: String { t("本周 · Opus", "This week · Opus") }
+    var weekSonnet: String { t("本周 · Sonnet", "This week · Sonnet") }
+    var weeklyBreakdown: String { t("本周额度去向", "Where this week's usage went") }
+    var extraUsage: String { t("超额用量", "Extra usage") }
+    var enabled: String { t("已开启", "On") }
+    var disabled: String { t("未开启", "Off") }
+    func updatedAt(_ time: String) -> String { t("更新于 \(time)", "Updated \(time)") }
+    var webDetails: String { t("网页详情", "Details") }
+    var quit: String { t("退出", "Quit") }
+    var languageHelp: String { t("界面语言", "Language") }
+
+    /// 语言选项名：具体语言始终用其本身的写法，方便看不懂当前语言的人找到自己的
+    func optionName(_ p: LanguagePreference) -> String {
+        switch p {
+        case .system: return t("跟随系统", "System default")
+        case .zh: return "中文"
+        case .en: return "English"
+        }
+    }
+
+    // 菜单栏标签：字号只有 8.5pt，保持简短
+    var barFiveHour: String { t("5小时", "5 HR") }
+    var barWeek: String { t("本周", "WEEK") }
+
+    // 倒计时与重置时间
+    var resetUnknown: String { t("重置时间未知", "Reset time unknown") }
+    func countdown(days: Int, hours: Int, mins: Int) -> String {
+        if days > 0 { return t("\(days) 天 \(hours) 小时", "\(days)d \(hours)h") }
+        if hours > 0 { return t("\(hours) 小时 \(mins) 分", "\(hours)h \(mins)m") }
+        return t("\(mins) 分钟", "\(mins)m")
+    }
+    func today(_ time: String) -> String { t("今天 \(time)", "today \(time)") }
+    func resets(in countdown: String, at: String) -> String {
+        t("\(countdown)后重置 · \(at)", "Resets in \(countdown) · \(at)")
+    }
+    var dateLocale: Locale { Locale(identifier: lang == .zh ? "zh_CN" : "en_US") }
+    var dayAndTimeFormat: String { lang == .zh ? "M月d日 EEE HH:mm" : "EEE, MMM d HH:mm" }
+
+    func describe(_ error: Error) -> String {
+        guard let e = error as? UsageError else { return error.localizedDescription }
+        switch e {
+        case .keychainUnavailable(let code):
+            return t("读不到 Claude Code 登录信息（security 退出码 \(code)），先在终端运行 claude 登录",
+                     "Can't read Claude Code login (security exit code \(code)). Run claude in a terminal to sign in first.")
+        case .credentialsMalformed:
+            return t("钥匙串里的登录信息格式不认识", "Unrecognized login data format in Keychain.")
+        case .tokenExpired:
+            return t("token 已过期：在终端随便跑一次 claude 即可自动刷新",
+                     "Token expired. Run claude once in a terminal to refresh it.")
+        case .http(401):
+            return t("认证失败（401）：在终端跑一次 claude 刷新登录",
+                     "Authentication failed (401). Run claude in a terminal to refresh your login.")
+        case .http(429):
+            return t("请求太频繁（429），稍后自动重试", "Rate limited (429). Will retry automatically.")
+        case .http(let code):
+            return t("接口返回 HTTP \(code)", "Server returned HTTP \(code).")
+        case .network(let msg?):
+            return t("网络错误：\(msg)", "Network error: \(msg)")
+        case .network(nil):
+            return t("网络错误：没有 HTTP 响应", "Network error: no HTTP response.")
+        case .decode(let msg):
+            return t("返回格式变了，解析失败：\(msg)", "Response format changed, failed to parse: \(msg)")
         }
     }
 }
@@ -164,7 +288,7 @@ enum UsageClient {
                     return
                 }
                 guard let http = response as? HTTPURLResponse else {
-                    completion(.failure(UsageError.network("没有 HTTP 响应")))
+                    completion(.failure(UsageError.network(nil)))
                     return
                 }
                 guard http.statusCode == 200, let data = data else {
@@ -200,7 +324,7 @@ enum Severity {
 final class UsageStore: ObservableObject {
     @Published private(set) var usage: UsageResponse?
     @Published private(set) var plan: String?
-    @Published private(set) var errorMessage: String?
+    @Published private(set) var lastError: Error?   // 原始错误；文案在渲染时按当前语言生成
     @Published private(set) var lastUpdated: Date?
     @Published private(set) var isLoading = false
 
@@ -216,11 +340,11 @@ final class UsageStore: ObservableObject {
                 case .success(let (usage, plan)):
                     self.usage = usage
                     self.plan = plan
-                    self.errorMessage = nil
+                    self.lastError = nil
                     self.lastUpdated = Date()
                 case .failure(let error):
                     // 保留上一次成功的数据，只显示错误
-                    self.errorMessage = error.localizedDescription
+                    self.lastError = error
                 }
                 self.isLoading = false
                 self.onChange?()
@@ -252,12 +376,16 @@ enum Fmt {
         f.dateFormat = "HH:mm"
         return f
     }()
-    private static let dayAndTime: DateFormatter = {
+    /// 两种语言各缓存一个，避免每次渲染都新建 DateFormatter
+    private static var dayAndTimeCache: [Lang: DateFormatter] = [:]
+    private static func dayAndTime(_ s: Strings) -> DateFormatter {
+        if let cached = dayAndTimeCache[s.lang] { return cached }
         let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = "M月d日 EEE HH:mm"
+        f.locale = s.dateLocale
+        f.dateFormat = s.dayAndTimeFormat
+        dayAndTimeCache[s.lang] = f
         return f
-    }()
+    }
 
     static func parse(_ s: String?) -> Date? {
         guard let s = s else { return nil }
@@ -269,19 +397,16 @@ enum Fmt {
         return "\(Int(v.rounded()))%"
     }
 
-    static func countdown(to date: Date, now: Date) -> String {
+    static func countdown(to date: Date, now: Date, _ s: Strings) -> String {
         let secs = max(0, Int(date.timeIntervalSince(now)))
-        let days = secs / 86400, hours = (secs % 86400) / 3600, mins = (secs % 3600) / 60
-        if days > 0 { return "\(days) 天 \(hours) 小时" }
-        if hours > 0 { return "\(hours) 小时 \(mins) 分" }
-        return "\(mins) 分钟"
+        return s.countdown(days: secs / 86400, hours: (secs % 86400) / 3600, mins: (secs % 3600) / 60)
     }
 
-    static func resetText(_ s: String?, now: Date) -> String {
-        guard let date = parse(s) else { return "重置时间未知" }
+    static func resetText(_ raw: String?, now: Date, _ s: Strings) -> String {
+        guard let date = parse(raw) else { return s.resetUnknown }
         let sameDay = Calendar.current.isDate(date, inSameDayAs: now)
-        let at = sameDay ? "今天 \(timeOnly.string(from: date))" : dayAndTime.string(from: date)
-        return "\(countdown(to: date, now: now))后重置 · \(at)"
+        let at = sameDay ? s.today(timeOnly.string(from: date)) : dayAndTime(s).string(from: date)
+        return s.resets(in: countdown(to: date, now: now, s), at: at)
     }
 
     static func time(_ d: Date) -> String { timeOnly.string(from: d) }
@@ -363,6 +488,7 @@ struct LimitCard: View {
     let window: UsageWindow
     let severity: Severity
     let now: Date
+    let strings: Strings
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -377,7 +503,7 @@ struct LimitCard: View {
                     .foregroundStyle(severity == .normal ? Color.primary : severity.color)
             }
             UsageBar(value: window.utilization ?? 0, color: severity.color)
-            Text(Fmt.resetText(window.resetsAt, now: now))
+            Text(Fmt.resetText(window.resetsAt, now: now, strings))
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
         }
@@ -408,33 +534,35 @@ struct FooterButton: View {
 
 struct PopoverView: View {
     @ObservedObject var store: UsageStore
+    @ObservedObject var language: LanguageSettings
     let openWeb: () -> Void
     let quit: () -> Void
 
     var body: some View {
+        let s = language.strings
         TimelineView(.periodic(from: .now, by: 30)) { context in
             VStack(alignment: .leading, spacing: 12) {
-                header
-                if let err = store.errorMessage { errorBanner(err) }
+                header(s)
+                if let err = store.lastError { errorBanner(s.describe(err)) }
                 if let usage = store.usage {
-                    content(usage, now: context.date)
-                } else if store.errorMessage == nil {
+                    content(usage, now: context.date, s)
+                } else if store.lastError == nil {
                     HStack { Spacer(); ProgressView().controlSize(.small); Spacer() }.padding(.vertical, 30)
                 }
                 Divider()
-                footer
+                footer(s)
             }
             .padding(14)
             .frame(width: Config.popoverWidth)
         }
     }
 
-    private var header: some View {
+    private func header(_ s: Strings) -> some View {
         HStack(spacing: 8) {
             StarburstShape()
                 .stroke(Color(nsColor: Palette.brand), style: StrokeStyle(lineWidth: 2.6, lineCap: .round))
                 .frame(width: 20, height: 20)
-            Text("Claude 用量").font(.system(size: 14, weight: .semibold))
+            Text(s.appTitle).font(.system(size: 14, weight: .semibold))
             if let plan = Fmt.planName(store.plan) {
                 Text(plan)
                     .font(.system(size: 10, weight: .semibold))
@@ -452,7 +580,7 @@ struct PopoverView: View {
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
             .keyboardShortcut("r")
-            .help("立即刷新（⌘R）")
+            .help(s.refreshHelp)
         }
     }
 
@@ -467,22 +595,22 @@ struct PopoverView: View {
     }
 
     @ViewBuilder
-    private func content(_ usage: UsageResponse, now: Date) -> some View {
+    private func content(_ usage: UsageResponse, now: Date, _ s: Strings) -> some View {
         if let w = usage.fiveHour, w.utilization != nil {
-            LimitCard(title: "5 小时会话", icon: "clock", window: w, severity: store.severity(w.utilization), now: now)
+            LimitCard(title: s.fiveHourSession, icon: "clock", window: w, severity: store.severity(w.utilization), now: now, strings: s)
         }
         if let w = usage.sevenDay, w.utilization != nil {
-            LimitCard(title: "本周 · 全部模型", icon: "calendar", window: w, severity: store.severity(w.utilization), now: now)
+            LimitCard(title: s.weekAllModels, icon: "calendar", window: w, severity: store.severity(w.utilization), now: now, strings: s)
         }
         if let w = usage.sevenDayOpus, w.utilization != nil {
-            LimitCard(title: "本周 · Opus", icon: "sparkles", window: w, severity: store.severity(w.utilization), now: now)
+            LimitCard(title: s.weekOpus, icon: "sparkles", window: w, severity: store.severity(w.utilization), now: now, strings: s)
         }
         if let w = usage.sevenDaySonnet, w.utilization != nil {
-            LimitCard(title: "本周 · Sonnet", icon: "sparkle", window: w, severity: store.severity(w.utilization), now: now)
+            LimitCard(title: s.weekSonnet, icon: "sparkle", window: w, severity: store.severity(w.utilization), now: now, strings: s)
         }
         if let rows = usage.sevenDayBreakdown?.rows, !rows.isEmpty {
             VStack(alignment: .leading, spacing: 7) {
-                Text("本周额度去向")
+                Text(s.weeklyBreakdown)
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
                 ForEach(rows, id: \.displayName) { row in
@@ -500,9 +628,9 @@ struct PopoverView: View {
         }
         if let extra = usage.extraUsage?.isEnabled {
             HStack {
-                Text("超额用量").font(.system(size: 12))
+                Text(s.extraUsage).font(.system(size: 12))
                 Spacer()
-                Text(extra ? "已开启" : "未开启")
+                Text(extra ? s.enabled : s.disabled)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(extra ? Color(nsColor: Palette.brand) : .secondary)
             }
@@ -510,17 +638,38 @@ struct PopoverView: View {
         }
     }
 
-    private var footer: some View {
+    private func footer(_ s: Strings) -> some View {
         HStack(spacing: 2) {
             if let t = store.lastUpdated {
-                Text("更新于 \(Fmt.time(t))")
+                Text(s.updatedAt(Fmt.time(t)))
                     .font(.system(size: 11))
                     .foregroundStyle(.tertiary)
             }
             Spacer()
-            FooterButton(title: "网页详情", icon: "safari", action: openWeb)
-            FooterButton(title: "退出", icon: "power", action: quit)
+            languageMenu(s)
+            FooterButton(title: s.webDetails, icon: "safari", action: openWeb)
+            FooterButton(title: s.quit, icon: "power", action: quit)
         }
+    }
+    /// 语言切换：跟随系统 / 中文 / English，选择即时生效并持久化
+    private func languageMenu(_ s: Strings) -> some View {
+        Menu {
+            Picker(selection: $language.preference) {
+                ForEach(LanguagePreference.allCases) { option in
+                    Text(s.optionName(option)).tag(option)
+                }
+            } label: {
+                EmptyView()
+            }
+            .pickerStyle(.inline)
+        } label: {
+            Image(systemName: "globe").font(.system(size: 12))
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .padding(.horizontal, 6)
+        .help(s.languageHelp)
     }
 }
 
@@ -589,6 +738,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private let popover = NSPopover()
     private let store = UsageStore()
+    private let language = LanguageSettings()
     private var timer: Timer?
     private var appearanceObservation: NSKeyValueObservation?
 
@@ -604,6 +754,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover.animates = true
         let hosting = NSHostingController(rootView: PopoverView(
             store: store,
+            language: language,
             openWeb: { [weak self] in
                 self?.popover.performClose(nil)
                 NSWorkspace.shared.open(Config.webUsageURL)
@@ -618,6 +769,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.updateStatusItem()
             self?.writeSnapshotIfRequested()
         }
+        language.onChange = { [weak self] in self?.updateStatusItem() }
         updateStatusItem()
         store.refresh()
         timer = Timer.scheduledTimer(withTimeInterval: Config.refreshIntervalSeconds, repeats: true) { [weak self] _ in
@@ -631,27 +783,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func updateStatusItem() {
         guard let button = statusItem.button else { return }
+        let s = language.strings
         let columns: [MenuBarImage.Column]
         if let usage = store.usage {
-            let stale = store.errorMessage != nil
+            let stale = store.lastError != nil
             columns = [
-                .init(value: Fmt.percent(usage.fiveHour?.utilization), label: "5 HR",
+                .init(value: Fmt.percent(usage.fiveHour?.utilization), label: s.barFiveHour,
                       severity: store.severity(usage.fiveHour?.utilization)),
-                .init(value: Fmt.percent(usage.sevenDay?.utilization), label: stale ? "WEEK ⚠︎" : "WEEK",
+                .init(value: Fmt.percent(usage.sevenDay?.utilization), label: stale ? "\(s.barWeek) ⚠︎" : s.barWeek,
                       severity: store.severity(usage.sevenDay?.utilization)),
             ]
         } else {
-            columns = [.init(value: store.errorMessage == nil ? "…" : "⚠︎", label: "CLAUDE", severity: nil)]
+            columns = [.init(value: store.lastError == nil ? "…" : "⚠︎", label: "CLAUDE", severity: nil)]
         }
         button.image = MenuBarImage.make(columns: columns)
-        button.toolTip = "Claude 用量"
+        button.toolTip = s.appTitle
     }
 
     /// 调试用：设置环境变量 CLAUDE_USAGE_SNAPSHOT=<png 路径> 启动时，把面板和菜单栏图标渲染成图片后退出
     private func writeSnapshotIfRequested() {
         guard let path = ProcessInfo.processInfo.environment["CLAUDE_USAGE_SNAPSHOT"] else { return }
         for (suffix, scheme) in [("light", ColorScheme.light), ("dark", ColorScheme.dark)] {
-            let view = PopoverView(store: store, openWeb: {}, quit: {})
+            let view = PopoverView(store: store, language: language, openWeb: {}, quit: {})
                 .background(scheme == .dark ? Color(white: 0.16) : Color(white: 0.96))
                 .environment(\.colorScheme, scheme)
             let renderer = ImageRenderer(content: view)
