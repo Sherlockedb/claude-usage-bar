@@ -1,0 +1,694 @@
+// Claude 套餐用量菜单栏小工具
+// 数据来源：Claude Code 登录后存进钥匙串的 OAuth token + /api/oauth/usage（非公开接口，字段可能变动）
+// 安全约束：token 只在内存里用于请求头，绝不打印、不落盘；token 过期时不自行刷新（刷新会轮换 refresh token，可能把 Claude Code 挤下线）
+
+import AppKit
+import Foundation
+import SwiftUI
+
+// MARK: - 常量
+
+enum Config {
+    static let usageURL = URL(string: "https://api.anthropic.com/api/oauth/usage")!
+    static let webUsageURL = URL(string: "https://claude.ai/settings/usage")!
+    static let keychainService = "Claude Code-credentials"
+    static let betaHeader = "oauth-2025-04-20"
+    static let userAgent = "claude-usage-bar/0.2"
+    static let refreshIntervalSeconds: TimeInterval = 300   // 5 分钟拉一次，避免频繁请求
+    static let requestTimeoutSeconds: TimeInterval = 15
+    static let fallbackWarningPercent = 75.0                // 接口没给 meter 阈值时的兜底
+    static let fallbackCriticalPercent = 90.0
+    static let popoverWidth: CGFloat = 320
+    static let minSecondsBetweenOpenRefresh: TimeInterval = 60   // 打开面板时最多每分钟刷新一次
+}
+
+enum Palette {
+    static let brand = NSColor(srgbRed: 0xD9 / 255, green: 0x77 / 255, blue: 0x57 / 255, alpha: 1)   // Claude 橙
+    static let warning = NSColor(srgbRed: 0xE5 / 255, green: 0xA1 / 255, blue: 0x00 / 255, alpha: 1)
+    static let critical = NSColor.systemRed
+}
+
+// MARK: - 数据模型（只解析需要的字段，其余忽略）
+
+struct Credentials: Decodable {
+    struct OAuth: Decodable {
+        let accessToken: String
+        let expiresAt: Double?          // 毫秒时间戳
+        let subscriptionType: String?
+    }
+    let claudeAiOauth: OAuth
+}
+
+struct UsageWindow: Decodable {
+    let utilization: Double?
+    let resetsAt: String?
+    enum CodingKeys: String, CodingKey {
+        case utilization
+        case resetsAt = "resets_at"
+    }
+}
+
+struct Meter: Decodable {
+    let warning: Double?
+    let critical: Double?
+}
+
+struct BreakdownRow: Decodable {
+    let displayName: String
+    let percentOfLimit: Double?
+    enum CodingKeys: String, CodingKey {
+        case displayName = "display_name"
+        case percentOfLimit = "percent_of_limit"
+    }
+}
+
+struct Breakdown: Decodable {
+    let rows: [BreakdownRow]?
+}
+
+struct ExtraUsage: Decodable {
+    let isEnabled: Bool?
+    enum CodingKeys: String, CodingKey { case isEnabled = "is_enabled" }
+}
+
+struct UsageResponse: Decodable {
+    let fiveHour: UsageWindow?
+    let sevenDay: UsageWindow?
+    let sevenDayOpus: UsageWindow?
+    let sevenDaySonnet: UsageWindow?
+    let meter: Meter?
+    let sevenDayBreakdown: Breakdown?
+    let extraUsage: ExtraUsage?
+    enum CodingKeys: String, CodingKey {
+        case fiveHour = "five_hour"
+        case sevenDay = "seven_day"
+        case sevenDayOpus = "seven_day_opus"
+        case sevenDaySonnet = "seven_day_sonnet"
+        case meter
+        case sevenDayBreakdown = "seven_day_breakdown"
+        case extraUsage = "extra_usage"
+    }
+}
+
+enum UsageError: LocalizedError {
+    case keychainUnavailable(Int32)
+    case credentialsMalformed
+    case tokenExpired
+    case http(Int)
+    case network(String)
+    case decode(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .keychainUnavailable(let code): return "读不到 Claude Code 登录信息（security 退出码 \(code)），先在终端运行 claude 登录"
+        case .credentialsMalformed: return "钥匙串里的登录信息格式不认识"
+        case .tokenExpired: return "token 已过期：在终端随便跑一次 claude 即可自动刷新"
+        case .http(let code) where code == 401: return "认证失败（401）：在终端跑一次 claude 刷新登录"
+        case .http(let code) where code == 429: return "请求太频繁（429），稍后自动重试"
+        case .http(let code): return "接口返回 HTTP \(code)"
+        case .network(let msg): return "网络错误：\(msg)"
+        case .decode(let msg): return "返回格式变了，解析失败：\(msg)"
+        }
+    }
+}
+
+// MARK: - 取数
+
+enum UsageClient {
+    /// 通过系统自带的 security 命令读钥匙串，避免未签名 App 直接访问钥匙串时反复弹授权框
+    static func loadCredentials() throws -> Credentials.OAuth {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+        process.arguments = ["find-generic-password", "-s", Config.keychainService, "-w"]
+        let stdout = Pipe()
+        process.standardOutput = stdout
+        process.standardError = Pipe()   // 丢弃 stderr，不输出任何内容
+        do {
+            try process.run()
+        } catch {
+            throw UsageError.keychainUnavailable(-1)
+        }
+        let data = stdout.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            throw UsageError.keychainUnavailable(process.terminationStatus)
+        }
+        guard let creds = try? JSONDecoder().decode(Credentials.self, from: data) else {
+            throw UsageError.credentialsMalformed
+        }
+        if let expiresMs = creds.claudeAiOauth.expiresAt,
+           Date(timeIntervalSince1970: expiresMs / 1000) < Date() {
+            throw UsageError.tokenExpired
+        }
+        return creds.claudeAiOauth
+    }
+
+    /// 在后台队列执行，completion 也在后台回调
+    static func fetch(completion: @escaping (Result<(UsageResponse, String?), Error>) -> Void) {
+        DispatchQueue.global(qos: .utility).async {
+            let oauth: Credentials.OAuth
+            do {
+                oauth = try loadCredentials()
+            } catch {
+                completion(.failure(error))
+                return
+            }
+            var request = URLRequest(url: Config.usageURL, timeoutInterval: Config.requestTimeoutSeconds)
+            request.setValue("Bearer \(oauth.accessToken)", forHTTPHeaderField: "Authorization")
+            request.setValue(Config.betaHeader, forHTTPHeaderField: "anthropic-beta")
+            request.setValue(Config.userAgent, forHTTPHeaderField: "User-Agent")
+
+            URLSession.shared.dataTask(with: request) { data, response, error in
+                if let error = error {
+                    completion(.failure(UsageError.network(error.localizedDescription)))
+                    return
+                }
+                guard let http = response as? HTTPURLResponse else {
+                    completion(.failure(UsageError.network("没有 HTTP 响应")))
+                    return
+                }
+                guard http.statusCode == 200, let data = data else {
+                    completion(.failure(UsageError.http(http.statusCode)))
+                    return
+                }
+                do {
+                    let usage = try JSONDecoder().decode(UsageResponse.self, from: data)
+                    completion(.success((usage, oauth.subscriptionType)))
+                } catch {
+                    completion(.failure(UsageError.decode(error.localizedDescription)))
+                }
+            }.resume()
+        }
+    }
+}
+
+// MARK: - 状态
+
+enum Severity {
+    case normal, warning, critical
+
+    var nsColor: NSColor {
+        switch self {
+        case .normal: return Palette.brand
+        case .warning: return Palette.warning
+        case .critical: return Palette.critical
+        }
+    }
+    var color: Color { Color(nsColor: nsColor) }
+}
+
+final class UsageStore: ObservableObject {
+    @Published private(set) var usage: UsageResponse?
+    @Published private(set) var plan: String?
+    @Published private(set) var errorMessage: String?
+    @Published private(set) var lastUpdated: Date?
+    @Published private(set) var isLoading = false
+
+    var onChange: (() -> Void)?
+
+    func refresh() {
+        guard !isLoading else { return }   // 防止重复点击并发请求
+        isLoading = true
+        UsageClient.fetch { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                switch result {
+                case .success(let (usage, plan)):
+                    self.usage = usage
+                    self.plan = plan
+                    self.errorMessage = nil
+                    self.lastUpdated = Date()
+                case .failure(let error):
+                    // 保留上一次成功的数据，只显示错误
+                    self.errorMessage = error.localizedDescription
+                }
+                self.isLoading = false
+                self.onChange?()
+            }
+        }
+    }
+
+    func severity(_ value: Double?) -> Severity {
+        guard let v = value else { return .normal }
+        let warning = usage?.meter?.warning ?? Config.fallbackWarningPercent
+        let critical = usage?.meter?.critical ?? Config.fallbackCriticalPercent
+        if v >= critical { return .critical }
+        if v >= warning { return .warning }
+        return .normal
+    }
+}
+
+// MARK: - 格式化
+
+enum Fmt {
+    private static let isoWithFraction: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    private static let iso = ISO8601DateFormatter()
+    private static let timeOnly: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+    private static let dayAndTime: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "M月d日 EEE HH:mm"
+        return f
+    }()
+
+    static func parse(_ s: String?) -> Date? {
+        guard let s = s else { return nil }
+        return iso.date(from: s) ?? isoWithFraction.date(from: s)
+    }
+
+    static func percent(_ v: Double?) -> String {
+        guard let v = v else { return "–" }
+        return "\(Int(v.rounded()))%"
+    }
+
+    static func countdown(to date: Date, now: Date) -> String {
+        let secs = max(0, Int(date.timeIntervalSince(now)))
+        let days = secs / 86400, hours = (secs % 86400) / 3600, mins = (secs % 3600) / 60
+        if days > 0 { return "\(days) 天 \(hours) 小时" }
+        if hours > 0 { return "\(hours) 小时 \(mins) 分" }
+        return "\(mins) 分钟"
+    }
+
+    static func resetText(_ s: String?, now: Date) -> String {
+        guard let date = parse(s) else { return "重置时间未知" }
+        let sameDay = Calendar.current.isDate(date, inSameDayAs: now)
+        let at = sameDay ? "今天 \(timeOnly.string(from: date))" : dayAndTime.string(from: date)
+        return "\(countdown(to: date, now: now))后重置 · \(at)"
+    }
+
+    static func time(_ d: Date) -> String { timeOnly.string(from: d) }
+
+    static func planName(_ raw: String?) -> String? {
+        guard let raw = raw, !raw.isEmpty else { return nil }
+        return raw.prefix(1).uppercased() + raw.dropFirst()
+    }
+}
+
+// MARK: - Claude 风格光芒标志（自绘，非官方 logo）
+
+enum Starburst {
+    static let rayCount = 10
+    static let innerRatio: CGFloat = 0.18
+    /// 长短交替的射线，看起来更像手绘
+    static func rays(center: CGPoint, radius: CGFloat) -> [(CGPoint, CGPoint)] {
+        (0..<rayCount).map { i in
+            let angle = CGFloat(i) / CGFloat(rayCount) * 2 * .pi - .pi / 2
+            let outer = radius * (i % 2 == 0 ? 1.0 : 0.78)
+            let inner = radius * innerRatio
+            return (CGPoint(x: center.x + cos(angle) * inner, y: center.y + sin(angle) * inner),
+                    CGPoint(x: center.x + cos(angle) * outer, y: center.y + sin(angle) * outer))
+        }
+    }
+
+    static func draw(in rect: NSRect, color: NSColor, lineWidthRatio: CGFloat = 0.16) {
+        let radius = min(rect.width, rect.height) / 2
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        let path = NSBezierPath()
+        for (a, b) in rays(center: center, radius: radius - radius * lineWidthRatio / 2) {
+            path.move(to: a)
+            path.line(to: b)
+        }
+        path.lineWidth = radius * lineWidthRatio * 2
+        path.lineCapStyle = .round
+        color.setStroke()
+        path.stroke()
+    }
+}
+
+struct StarburstShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let radius = min(rect.width, rect.height) / 2
+        var p = Path()
+        for (a, b) in Starburst.rays(center: CGPoint(x: rect.midX, y: rect.midY), radius: radius * 0.85) {
+            p.move(to: a)
+            p.addLine(to: b)
+        }
+        return p
+    }
+}
+
+// MARK: - 弹出面板（SwiftUI）
+
+struct UsageBar: View {
+    let value: Double
+    let color: Color
+    var height: CGFloat = 8
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.primary.opacity(0.08))
+                if value > 0 {   // 0% 时不画填充，避免残留小圆点
+                    Capsule()
+                        .fill(LinearGradient(colors: [color.opacity(0.75), color], startPoint: .leading, endPoint: .trailing))
+                        .frame(width: max(height, geo.size.width * CGFloat(min(value, 100)) / 100))
+                }
+            }
+        }
+        .frame(height: height)
+    }
+}
+
+struct LimitCard: View {
+    let title: String
+    let icon: String
+    let window: UsageWindow
+    let severity: Severity
+    let now: Date
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                Label(title, systemImage: icon)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(Fmt.percent(window.utilization))
+                    .font(.system(size: 22, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(severity == .normal ? Color.primary : severity.color)
+            }
+            UsageBar(value: window.utilization ?? 0, color: severity.color)
+            Text(Fmt.resetText(window.resetsAt, now: now))
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.05)))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary.opacity(0.06)))
+    }
+}
+
+struct FooterButton: View {
+    let title: String
+    let icon: String
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Label(title, systemImage: icon)
+                .font(.system(size: 12))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(hovering ? 0.1 : 0)))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+    }
+}
+
+struct PopoverView: View {
+    @ObservedObject var store: UsageStore
+    let openWeb: () -> Void
+    let quit: () -> Void
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 30)) { context in
+            VStack(alignment: .leading, spacing: 12) {
+                header
+                if let err = store.errorMessage { errorBanner(err) }
+                if let usage = store.usage {
+                    content(usage, now: context.date)
+                } else if store.errorMessage == nil {
+                    HStack { Spacer(); ProgressView().controlSize(.small); Spacer() }.padding(.vertical, 30)
+                }
+                Divider()
+                footer
+            }
+            .padding(14)
+            .frame(width: Config.popoverWidth)
+        }
+    }
+
+    private var header: some View {
+        HStack(spacing: 8) {
+            StarburstShape()
+                .stroke(Color(nsColor: Palette.brand), style: StrokeStyle(lineWidth: 2.6, lineCap: .round))
+                .frame(width: 20, height: 20)
+            Text("Claude 用量").font(.system(size: 14, weight: .semibold))
+            if let plan = Fmt.planName(store.plan) {
+                Text(plan)
+                    .font(.system(size: 10, weight: .semibold))
+                    .padding(.horizontal, 7).padding(.vertical, 2)
+                    .foregroundStyle(Color(nsColor: Palette.brand))
+                    .background(Capsule().fill(Color(nsColor: Palette.brand).opacity(0.15)))
+            }
+            Spacer()
+            Button(action: store.refresh) {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 12, weight: .medium))
+                    .rotationEffect(.degrees(store.isLoading ? 360 : 0))
+                    .animation(store.isLoading ? .linear(duration: 0.8).repeatForever(autoreverses: false) : .default, value: store.isLoading)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .keyboardShortcut("r")
+            .help("立即刷新（⌘R）")
+        }
+    }
+
+    private func errorBanner(_ text: String) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Color(nsColor: Palette.warning))
+            Text(text).font(.system(size: 11)).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: Palette.warning).opacity(0.12)))
+    }
+
+    @ViewBuilder
+    private func content(_ usage: UsageResponse, now: Date) -> some View {
+        if let w = usage.fiveHour, w.utilization != nil {
+            LimitCard(title: "5 小时会话", icon: "clock", window: w, severity: store.severity(w.utilization), now: now)
+        }
+        if let w = usage.sevenDay, w.utilization != nil {
+            LimitCard(title: "本周 · 全部模型", icon: "calendar", window: w, severity: store.severity(w.utilization), now: now)
+        }
+        if let w = usage.sevenDayOpus, w.utilization != nil {
+            LimitCard(title: "本周 · Opus", icon: "sparkles", window: w, severity: store.severity(w.utilization), now: now)
+        }
+        if let w = usage.sevenDaySonnet, w.utilization != nil {
+            LimitCard(title: "本周 · Sonnet", icon: "sparkle", window: w, severity: store.severity(w.utilization), now: now)
+        }
+        if let rows = usage.sevenDayBreakdown?.rows, !rows.isEmpty {
+            VStack(alignment: .leading, spacing: 7) {
+                Text("本周额度去向")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                ForEach(rows, id: \.displayName) { row in
+                    HStack(spacing: 8) {
+                        Text(row.displayName).font(.system(size: 12)).frame(width: 90, alignment: .leading)
+                        UsageBar(value: row.percentOfLimit ?? 0, color: Color(nsColor: Palette.brand).opacity(0.8), height: 5)
+                        Text(Fmt.percent(row.percentOfLimit))
+                            .font(.system(size: 11)).monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .frame(width: 34, alignment: .trailing)
+                    }
+                }
+            }
+            .padding(.horizontal, 2)
+        }
+        if let extra = usage.extraUsage?.isEnabled {
+            HStack {
+                Text("超额用量").font(.system(size: 12))
+                Spacer()
+                Text(extra ? "已开启" : "未开启")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(extra ? Color(nsColor: Palette.brand) : .secondary)
+            }
+            .padding(.horizontal, 2)
+        }
+    }
+
+    private var footer: some View {
+        HStack(spacing: 2) {
+            if let t = store.lastUpdated {
+                Text("更新于 \(Fmt.time(t))")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
+            }
+            Spacer()
+            FooterButton(title: "网页详情", icon: "safari", action: openWeb)
+            FooterButton(title: "退出", icon: "power", action: quit)
+        }
+    }
+}
+
+// MARK: - 菜单栏图标：光芒标志 + 两列“百分比 / 标签”
+
+enum BarStyle {
+    static let height: CGFloat = 22
+    static let logoSize: CGFloat = 14
+    static let logoGap: CGFloat = 5
+    static let valueFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+    static let labelFont = NSFont.systemFont(ofSize: 8.5, weight: .semibold)
+    static let labelAlpha: CGFloat = 0.8   // 标签与数字同色、稍淡；不用 secondaryLabelColor，它在透明菜单栏上对比度太低
+    static let columnGap: CGFloat = 7
+    static let sidePadding: CGFloat = 2
+    static let valueBaselineY: CGFloat = 8
+    static let labelBaselineY: CGFloat = 0
+}
+
+enum MenuBarImage {
+    struct Column {
+        let value: String
+        let label: String
+        let severity: Severity?
+    }
+
+    static func make(columns: [Column]) -> NSImage {
+        // 先用固定字体量宽度；颜色在绘制时用动态系统色，深浅色菜单栏都能自动适配
+        let widths = columns.map { col -> CGFloat in
+            let v = (col.value as NSString).size(withAttributes: [.font: BarStyle.valueFont]).width
+            let l = (col.label as NSString).size(withAttributes: [.font: BarStyle.labelFont]).width
+            return ceil(max(v, l))
+        }
+        let total = BarStyle.sidePadding * 2 + BarStyle.logoSize + BarStyle.logoGap
+            + widths.reduce(0, +) + BarStyle.columnGap * CGFloat(max(0, columns.count - 1))
+
+        let image = NSImage(size: NSSize(width: total, height: BarStyle.height), flipped: false) { _ in
+            let logoRect = NSRect(x: BarStyle.sidePadding, y: (BarStyle.height - BarStyle.logoSize) / 2,
+                                  width: BarStyle.logoSize, height: BarStyle.logoSize)
+            Starburst.draw(in: logoRect, color: Palette.brand)
+            var x = logoRect.maxX + BarStyle.logoGap
+            for (col, width) in zip(columns, widths) {
+                let valueColor: NSColor
+                switch col.severity {
+                case .warning?: valueColor = Palette.warning
+                case .critical?: valueColor = Palette.critical
+                default: valueColor = .labelColor
+                }
+                let value = NSAttributedString(string: col.value, attributes: [.font: BarStyle.valueFont, .foregroundColor: valueColor])
+                let label = NSAttributedString(string: col.label, attributes: [
+                    .font: BarStyle.labelFont, .foregroundColor: NSColor.labelColor.withAlphaComponent(BarStyle.labelAlpha), .kern: 0.3])
+                value.draw(at: NSPoint(x: x + (width - value.size().width) / 2, y: BarStyle.valueBaselineY))
+                label.draw(at: NSPoint(x: x + (width - label.size().width) / 2, y: BarStyle.labelBaselineY))
+                x += width + BarStyle.columnGap
+            }
+            return true
+        }
+        image.isTemplate = false
+        return image
+    }
+}
+
+// MARK: - App
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var statusItem: NSStatusItem!
+    private let popover = NSPopover()
+    private let store = UsageStore()
+    private var timer: Timer?
+    private var appearanceObservation: NSKeyValueObservation?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = statusItem.button {
+            button.imagePosition = .imageOnly
+            button.target = self
+            button.action = #selector(togglePopover)
+        }
+
+        popover.behavior = .transient
+        popover.animates = true
+        let hosting = NSHostingController(rootView: PopoverView(
+            store: store,
+            openWeb: { [weak self] in
+                self?.popover.performClose(nil)
+                NSWorkspace.shared.open(Config.webUsageURL)
+            },
+            quit: { NSApp.terminate(nil) }
+        ))
+        // 让面板尺寸跟随 SwiftUI 内容变化；否则面板停留在启动时（还没数据）的高度，内容从顶部被裁掉
+        hosting.sizingOptions = [.preferredContentSize]
+        popover.contentViewController = hosting
+
+        store.onChange = { [weak self] in
+            self?.updateStatusItem()
+            self?.writeSnapshotIfRequested()
+        }
+        updateStatusItem()
+        store.refresh()
+        timer = Timer.scheduledTimer(withTimeInterval: Config.refreshIntervalSeconds, repeats: true) { [weak self] _ in
+            self?.store.refresh()
+        }
+        // 切换深浅色时重绘
+        appearanceObservation = NSApp.observe(\.effectiveAppearance) { [weak self] _, _ in
+            DispatchQueue.main.async { self?.updateStatusItem() }
+        }
+    }
+
+    private func updateStatusItem() {
+        guard let button = statusItem.button else { return }
+        let columns: [MenuBarImage.Column]
+        if let usage = store.usage {
+            let stale = store.errorMessage != nil
+            columns = [
+                .init(value: Fmt.percent(usage.fiveHour?.utilization), label: "5 HR",
+                      severity: store.severity(usage.fiveHour?.utilization)),
+                .init(value: Fmt.percent(usage.sevenDay?.utilization), label: stale ? "WEEK ⚠︎" : "WEEK",
+                      severity: store.severity(usage.sevenDay?.utilization)),
+            ]
+        } else {
+            columns = [.init(value: store.errorMessage == nil ? "…" : "⚠︎", label: "CLAUDE", severity: nil)]
+        }
+        button.image = MenuBarImage.make(columns: columns)
+        button.toolTip = "Claude 用量"
+    }
+
+    /// 调试用：设置环境变量 CLAUDE_USAGE_SNAPSHOT=<png 路径> 启动时，把面板和菜单栏图标渲染成图片后退出
+    private func writeSnapshotIfRequested() {
+        guard let path = ProcessInfo.processInfo.environment["CLAUDE_USAGE_SNAPSHOT"] else { return }
+        for (suffix, scheme) in [("light", ColorScheme.light), ("dark", ColorScheme.dark)] {
+            let view = PopoverView(store: store, openWeb: {}, quit: {})
+                .background(scheme == .dark ? Color(white: 0.16) : Color(white: 0.96))
+                .environment(\.colorScheme, scheme)
+            let renderer = ImageRenderer(content: view)
+            renderer.scale = 2
+            if let cg = renderer.cgImage,
+               let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) {
+                do { try png.write(to: URL(fileURLWithPath: "\(path)-\(suffix).png")) }
+                catch { FileHandle.standardError.write("snapshot 写入失败：\(error)\n".data(using: .utf8)!) }
+            }
+        }
+        NSApp.terminate(nil)
+    }
+
+    @objc private func togglePopover() {
+        guard let button = statusItem.button else { return }
+        if popover.isShown {
+            popover.performClose(nil)
+        } else {
+            // 打开时数据超过 1 分钟才顺便刷新，避免频繁开关面板触发限流
+            if let t = store.lastUpdated, Date().timeIntervalSince(t) < Config.minSecondsBetweenOpenRefresh {
+            } else {
+                store.refresh()
+            }
+            if let view = popover.contentViewController?.view {
+                view.layoutSubtreeIfNeeded()
+                popover.contentSize = view.fittingSize   // 显示前按当前内容重算一次尺寸
+            }
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            popover.contentViewController?.view.window?.makeKey()
+        }
+    }
+}
+
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    let delegate = AppDelegate()
+    app.delegate = delegate
+    app.setActivationPolicy(.accessory)   // 不显示 Dock 图标
+    app.run()
+}
