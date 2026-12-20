@@ -100,7 +100,7 @@ enum UsageError: Error {
     case decode(String)
 }
 
-// MARK: - 界面语言
+// MARK: - 设置（界面语言、菜单栏样式）
 
 /// 用户在面板里选的语言；存进 UserDefaults
 enum LanguagePreference: String, CaseIterable, Identifiable {
@@ -119,12 +119,26 @@ enum Lang {
     }
 }
 
-final class LanguageSettings: ObservableObject {
-    static let defaultsKey = "languagePreference"
+/// 菜单栏显示方式（外环本周、中心饼图 5 小时）：用量环 + 两行小字数字 / 只有用量环
+/// rawValue 沿用旧值 ringsAndNumbers，之前存过的设置直接对应到现在的“圆环 + 数字”
+enum BarDisplayMode: String, CaseIterable, Identifiable {
+    case ringsAndNumbers, ringsOnly
+    var id: String { rawValue }
+}
 
-    @Published var preference: LanguagePreference {
+final class AppSettings: ObservableObject {
+    static let languageKey = "languagePreference"
+    static let barModeKey = "barDisplayMode"
+
+    @Published var languagePreference: LanguagePreference {
         didSet {
-            UserDefaults.standard.set(preference.rawValue, forKey: Self.defaultsKey)
+            UserDefaults.standard.set(languagePreference.rawValue, forKey: Self.languageKey)
+            onChange?()
+        }
+    }
+    @Published var barMode: BarDisplayMode {
+        didSet {
+            UserDefaults.standard.set(barMode.rawValue, forKey: Self.barModeKey)
             onChange?()
         }
     }
@@ -132,14 +146,15 @@ final class LanguageSettings: ObservableObject {
     private var localeObserver: NSObjectProtocol?
 
     init() {
-        // 存储值不认识（手改、旧版本等）时回落到跟随系统
-        let stored = UserDefaults.standard.string(forKey: Self.defaultsKey)
-        preference = stored.flatMap(LanguagePreference.init(rawValue:)) ?? .system
+        // 存储值不认识（手改、旧版本等）时回落到默认值
+        let defaults = UserDefaults.standard
+        languagePreference = defaults.string(forKey: Self.languageKey).flatMap(LanguagePreference.init(rawValue:)) ?? .system
+        barMode = defaults.string(forKey: Self.barModeKey).flatMap(BarDisplayMode.init(rawValue:)) ?? .ringsAndNumbers
         // 系统语言/地区变化时，“跟随系统”模式需要重绘
         localeObserver = NotificationCenter.default.addObserver(
             forName: NSLocale.currentLocaleDidChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            guard let self = self, self.preference == .system else { return }
+            guard let self = self, self.languagePreference == .system else { return }
             self.objectWillChange.send()
             self.onChange?()
         }
@@ -150,7 +165,7 @@ final class LanguageSettings: ObservableObject {
     }
 
     var lang: Lang {
-        switch preference {
+        switch languagePreference {
         case .system: return Lang.fromSystem()
         case .zh: return .zh
         case .en: return .en
@@ -179,7 +194,20 @@ struct Strings {
     func updatedAt(_ time: String) -> String { t("更新于 \(time)", "Updated \(time)") }
     var webDetails: String { t("网页详情", "Details") }
     var quit: String { t("退出", "Quit") }
-    var languageHelp: String { t("界面语言", "Language") }
+    var settingsHelp: String { t("设置", "Settings") }
+    var languageSection: String { t("语言", "Language") }
+    var barModeSection: String { t("菜单栏", "Menu bar") }
+    func barModeName(_ m: BarDisplayMode) -> String {
+        switch m {
+        case .ringsAndNumbers: return t("圆环 + 数字", "Rings + numbers")
+        case .ringsOnly: return t("仅圆环", "Rings only")
+        }
+    }
+    /// 菜单栏悬停提示：说明两个圆环分别代表什么，极简模式下靠它认读
+    func barTooltip(fiveHour: String, week: String) -> String {
+        t("Claude 套餐用量\n外环 · 本周 \(week)\n中心 · 5 小时 \(fiveHour)",
+          "Claude plan usage\nOuter ring · This week \(week)\nCenter · 5-hour \(fiveHour)")
+    }
 
     /// 语言选项名：具体语言始终用其本身的写法，方便看不懂当前语言的人找到自己的
     func optionName(_ p: LanguagePreference) -> String {
@@ -190,9 +218,9 @@ struct Strings {
         }
     }
 
-    // 菜单栏标签：字号只有 8.5pt，保持简短
-    var barFiveHour: String { t("5小时", "5 HR") }
-    var barWeek: String { t("本周", "WEEK") }
+    // 菜单栏两行小字的标签：字号只有 9pt，保持简短
+    var compactFiveHour: String { t("5小时", "5H") }
+    var compactWeek: String { t("本周", "WK") }
 
     // 倒计时与重置时间
     var resetUnknown: String { t("重置时间未知", "Reset time unknown") }
@@ -432,20 +460,6 @@ enum Starburst {
                     CGPoint(x: center.x + cos(angle) * outer, y: center.y + sin(angle) * outer))
         }
     }
-
-    static func draw(in rect: NSRect, color: NSColor, lineWidthRatio: CGFloat = 0.16) {
-        let radius = min(rect.width, rect.height) / 2
-        let center = CGPoint(x: rect.midX, y: rect.midY)
-        let path = NSBezierPath()
-        for (a, b) in rays(center: center, radius: radius - radius * lineWidthRatio / 2) {
-            path.move(to: a)
-            path.line(to: b)
-        }
-        path.lineWidth = radius * lineWidthRatio * 2
-        path.lineCapStyle = .round
-        color.setStroke()
-        path.stroke()
-    }
 }
 
 struct StarburstShape: Shape {
@@ -534,12 +548,12 @@ struct FooterButton: View {
 
 struct PopoverView: View {
     @ObservedObject var store: UsageStore
-    @ObservedObject var language: LanguageSettings
+    @ObservedObject var settings: AppSettings
     let openWeb: () -> Void
     let quit: () -> Void
 
     var body: some View {
-        let s = language.strings
+        let s = settings.strings
         TimelineView(.periodic(from: .now, by: 30)) { context in
             VStack(alignment: .leading, spacing: 12) {
                 header(s)
@@ -646,70 +660,126 @@ struct PopoverView: View {
                     .foregroundStyle(.tertiary)
             }
             Spacer()
-            languageMenu(s)
+            settingsMenu(s)
             FooterButton(title: s.webDetails, icon: "safari", action: openWeb)
             FooterButton(title: s.quit, icon: "power", action: quit)
         }
     }
-    /// 语言切换：跟随系统 / 中文 / English，选择即时生效并持久化
-    private func languageMenu(_ s: Strings) -> some View {
+    /// 设置菜单：语言、菜单栏样式；选择即时生效并持久化
+    private func settingsMenu(_ s: Strings) -> some View {
         Menu {
-            Picker(selection: $language.preference) {
-                ForEach(LanguagePreference.allCases) { option in
-                    Text(s.optionName(option)).tag(option)
-                }
-            } label: {
-                EmptyView()
+            Section(s.languageSection) {
+                Picker(selection: $settings.languagePreference) {
+                    ForEach(LanguagePreference.allCases) { option in
+                        Text(s.optionName(option)).tag(option)
+                    }
+                } label: { EmptyView() }
+                .pickerStyle(.inline)
             }
-            .pickerStyle(.inline)
+            Section(s.barModeSection) {
+                Picker(selection: $settings.barMode) {
+                    ForEach(BarDisplayMode.allCases) { mode in
+                        Text(s.barModeName(mode)).tag(mode)
+                    }
+                } label: { EmptyView() }
+                .pickerStyle(.inline)
+            }
         } label: {
-            Image(systemName: "globe").font(.system(size: 12))
+            Image(systemName: "gearshape").font(.system(size: 12))
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
         .padding(.horizontal, 6)
-        .help(s.languageHelp)
+        .help(s.settingsHelp)
     }
 }
 
-// MARK: - 菜单栏图标：光芒标志 + 两列“百分比 / 标签”
+// MARK: - 菜单栏图标：用量环（外环本周、中心实心饼图 5 小时）+ 可选的两列“百分比 / 标签”
 
 enum BarStyle {
     static let height: CGFloat = 22
-    static let logoSize: CGFloat = 14
-    static let logoGap: CGFloat = 5
+    static let ringBoxSize: CGFloat = 20          // 用量环占的方形区域
+    static let outerRingRadius: CGFloat = 8.6
+    static let outerRingWidth: CGFloat = 1.8
+    static let innerPieRadius: CGFloat = 5.4      // 中心用实心饼图而不是细环：缩小后面积比线条显眼得多
+    static let ringTrackAlpha: CGFloat = 0.22
+    static let ringGap: CGFloat = 4               // 圆环与数字之间
     static let valueFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
     static let labelFont = NSFont.systemFont(ofSize: 8.5, weight: .semibold)
     static let labelAlpha: CGFloat = 0.8   // 标签与数字同色、稍淡；不用 secondaryLabelColor，它在透明菜单栏上对比度太低
     static let columnGap: CGFloat = 7
-    static let sidePadding: CGFloat = 2
+    static let sidePadding: CGFloat = 1
     static let valueBaselineY: CGFloat = 8
     static let labelBaselineY: CGFloat = 0
+    static let centeredValueBaselineY: CGFloat = 4   // 没有标签的列（如 ⚠︎）垂直居中
+    // 紧凑模式：两行“标签 数值”，标签左对齐、数值右对齐
+    static let compactFont = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .semibold)
+    static let compactLabelValueGap: CGFloat = 5
+    static let compactTopBaselineY: CGFloat = 10.5
+    static let compactBottomBaselineY: CGFloat = 0.5
 }
 
 enum MenuBarImage {
     struct Column {
         let value: String
-        let label: String
+        let label: String   // 空字符串表示只显示数值、垂直居中
         let severity: Severity?
     }
 
-    static func make(columns: [Column]) -> NSImage {
+    /// 紧凑模式的一行，最多两行（上、下）
+    struct CompactLine {
+        let label: String
+        let value: String
+        let severity: Severity
+    }
+
+    /// 百分比 0...100；nil 表示暂无数据，只画底轨
+    struct Rings {
+        let week: Double?
+        let weekSeverity: Severity
+        let fiveHour: Double?
+        let fiveHourSeverity: Severity
+    }
+
+    static func make(rings: Rings, compactLines: [CompactLine] = [], columns: [Column]) -> NSImage {
+        precondition(compactLines.count <= 2, "菜单栏高度只放得下两行")
         // 先用固定字体量宽度；颜色在绘制时用动态系统色，深浅色菜单栏都能自动适配
         let widths = columns.map { col -> CGFloat in
             let v = (col.value as NSString).size(withAttributes: [.font: BarStyle.valueFont]).width
             let l = (col.label as NSString).size(withAttributes: [.font: BarStyle.labelFont]).width
             return ceil(max(v, l))
         }
-        let total = BarStyle.sidePadding * 2 + BarStyle.logoSize + BarStyle.logoGap
-            + widths.reduce(0, +) + BarStyle.columnGap * CGFloat(max(0, columns.count - 1))
+        let columnsWidth = columns.isEmpty ? 0
+            : BarStyle.ringGap + widths.reduce(0, +) + BarStyle.columnGap * CGFloat(columns.count - 1)
+        let compactAttrs: [NSAttributedString.Key: Any] = [.font: BarStyle.compactFont]
+        let compactLabelWidth = ceil(compactLines.map { ($0.label as NSString).size(withAttributes: compactAttrs).width }.max() ?? 0)
+        let compactValueWidth = ceil(compactLines.map { ($0.value as NSString).size(withAttributes: compactAttrs).width }.max() ?? 0)
+        let compactWidth = compactLines.isEmpty ? 0
+            : BarStyle.ringGap + compactLabelWidth + BarStyle.compactLabelValueGap + compactValueWidth
+        let total = BarStyle.sidePadding * 2 + BarStyle.ringBoxSize + compactWidth + columnsWidth
 
         let image = NSImage(size: NSSize(width: total, height: BarStyle.height), flipped: false) { _ in
-            let logoRect = NSRect(x: BarStyle.sidePadding, y: (BarStyle.height - BarStyle.logoSize) / 2,
-                                  width: BarStyle.logoSize, height: BarStyle.logoSize)
-            Starburst.draw(in: logoRect, color: Palette.brand)
-            var x = logoRect.maxX + BarStyle.logoGap
+            let center = CGPoint(x: BarStyle.sidePadding + BarStyle.ringBoxSize / 2, y: BarStyle.height / 2)
+            drawRing(center: center, radius: BarStyle.outerRingRadius, width: BarStyle.outerRingWidth,
+                     percent: rings.week, color: rings.weekSeverity.nsColor)
+            drawPie(center: center, radius: BarStyle.innerPieRadius,
+                    percent: rings.fiveHour, color: rings.fiveHourSeverity.nsColor)
+
+            if !compactLines.isEmpty {
+                let labelX = BarStyle.sidePadding + BarStyle.ringBoxSize + BarStyle.ringGap
+                let valueRight = labelX + compactLabelWidth + BarStyle.compactLabelValueGap + compactValueWidth
+                for (line, y) in zip(compactLines, [BarStyle.compactTopBaselineY, BarStyle.compactBottomBaselineY]) {
+                    let label = NSAttributedString(string: line.label, attributes: [
+                        .font: BarStyle.compactFont, .foregroundColor: NSColor.labelColor.withAlphaComponent(BarStyle.labelAlpha)])
+                    let valueColor = line.severity == .normal ? NSColor.labelColor : line.severity.nsColor
+                    let value = NSAttributedString(string: line.value, attributes: [.font: BarStyle.compactFont, .foregroundColor: valueColor])
+                    label.draw(at: NSPoint(x: labelX, y: y))
+                    value.draw(at: NSPoint(x: valueRight - value.size().width, y: y))
+                }
+            }
+
+            var x = BarStyle.sidePadding + BarStyle.ringBoxSize + compactWidth + BarStyle.ringGap
             for (col, width) in zip(columns, widths) {
                 let valueColor: NSColor
                 switch col.severity {
@@ -718,10 +788,13 @@ enum MenuBarImage {
                 default: valueColor = .labelColor
                 }
                 let value = NSAttributedString(string: col.value, attributes: [.font: BarStyle.valueFont, .foregroundColor: valueColor])
-                let label = NSAttributedString(string: col.label, attributes: [
-                    .font: BarStyle.labelFont, .foregroundColor: NSColor.labelColor.withAlphaComponent(BarStyle.labelAlpha), .kern: 0.3])
-                value.draw(at: NSPoint(x: x + (width - value.size().width) / 2, y: BarStyle.valueBaselineY))
-                label.draw(at: NSPoint(x: x + (width - label.size().width) / 2, y: BarStyle.labelBaselineY))
+                let valueY = col.label.isEmpty ? BarStyle.centeredValueBaselineY : BarStyle.valueBaselineY
+                value.draw(at: NSPoint(x: x + (width - value.size().width) / 2, y: valueY))
+                if !col.label.isEmpty {
+                    let label = NSAttributedString(string: col.label, attributes: [
+                        .font: BarStyle.labelFont, .foregroundColor: NSColor.labelColor.withAlphaComponent(BarStyle.labelAlpha), .kern: 0.3])
+                    label.draw(at: NSPoint(x: x + (width - label.size().width) / 2, y: BarStyle.labelBaselineY))
+                }
                 x += width + BarStyle.columnGap
             }
             return true
@@ -729,16 +802,53 @@ enum MenuBarImage {
         image.isTemplate = false
         return image
     }
+
+    /// 底盘整圆 + 从 12 点方向顺时针的扇形
+    private static func drawPie(center: CGPoint, radius: CGFloat, percent: Double?, color: NSColor) {
+        let disc = NSRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
+        NSColor.labelColor.withAlphaComponent(BarStyle.ringTrackAlpha).setFill()
+        NSBezierPath(ovalIn: disc).fill()
+
+        guard let percent = percent, percent > 0 else { return }
+        let fraction = CGFloat(min(percent, 100)) / 100
+        let wedge = NSBezierPath()
+        wedge.move(to: center)
+        wedge.appendArc(withCenter: center, radius: radius, startAngle: 90, endAngle: 90 - 360 * fraction, clockwise: true)
+        wedge.close()
+        color.setFill()
+        wedge.fill()
+    }
+
+    /// 底轨整圈 + 从 12 点方向顺时针的进度弧
+    private static func drawRing(center: CGPoint, radius: CGFloat, width: CGFloat, percent: Double?, color: NSColor) {
+        let track = NSBezierPath()
+        track.appendArc(withCenter: center, radius: radius, startAngle: 0, endAngle: 360)
+        track.lineWidth = width
+        NSColor.labelColor.withAlphaComponent(BarStyle.ringTrackAlpha).setStroke()
+        track.stroke()
+
+        guard let percent = percent, percent > 0 else { return }   // 0% 不画，避免圆头端点留下一个点
+        let fraction = CGFloat(min(percent, 100)) / 100
+        let arc = NSBezierPath()
+        arc.appendArc(withCenter: center, radius: radius, startAngle: 90, endAngle: 90 - 360 * fraction, clockwise: true)
+        arc.lineWidth = width
+        arc.lineCapStyle = .round
+        color.setStroke()
+        arc.stroke()
+    }
 }
 
 // MARK: - App
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem!
     private let popover = NSPopover()
+    /// 面板打开期间监听其他 App 里的鼠标点击。本 App 是无 Dock 图标的 accessory 应用，打开面板时不会被激活，
+    /// .transient 依赖“App 失去激活”来关面板，所以点别处不会自动关闭，需要自己处理
+    private var outsideClickMonitor: Any?
     private let store = UsageStore()
-    private let language = LanguageSettings()
+    private let settings = AppSettings()
     private var timer: Timer?
     private var appearanceObservation: NSKeyValueObservation?
 
@@ -751,10 +861,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         popover.behavior = .transient
+        popover.delegate = self
         popover.animates = true
         let hosting = NSHostingController(rootView: PopoverView(
             store: store,
-            language: language,
+            settings: settings,
             openWeb: { [weak self] in
                 self?.popover.performClose(nil)
                 NSWorkspace.shared.open(Config.webUsageURL)
@@ -769,7 +880,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.updateStatusItem()
             self?.writeSnapshotIfRequested()
         }
-        language.onChange = { [weak self] in self?.updateStatusItem() }
+        settings.onChange = { [weak self] in self?.updateStatusItem() }
         updateStatusItem()
         store.refresh()
         timer = Timer.scheduledTimer(withTimeInterval: Config.refreshIntervalSeconds, repeats: true) { [weak self] _ in
@@ -783,28 +894,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func updateStatusItem() {
         guard let button = statusItem.button else { return }
-        let s = language.strings
+        let s = settings.strings
+        let fiveHour = store.usage?.fiveHour?.utilization
+        let week = store.usage?.sevenDay?.utilization
+        let rings = MenuBarImage.Rings(week: week, weekSeverity: store.severity(week),
+                                       fiveHour: fiveHour, fiveHourSeverity: store.severity(fiveHour))
+        let stale = store.lastError != nil
         let columns: [MenuBarImage.Column]
-        if let usage = store.usage {
-            let stale = store.lastError != nil
-            columns = [
-                .init(value: Fmt.percent(usage.fiveHour?.utilization), label: s.barFiveHour,
-                      severity: store.severity(usage.fiveHour?.utilization)),
-                .init(value: Fmt.percent(usage.sevenDay?.utilization), label: stale ? "\(s.barWeek) ⚠︎" : s.barWeek,
-                      severity: store.severity(usage.sevenDay?.utilization)),
-            ]
+        var compactLines: [MenuBarImage.CompactLine] = []
+        // 数据过期（最近一次刷新失败）时的提示列
+        let staleBadge: [MenuBarImage.Column] = stale ? [.init(value: "⚠︎", label: "", severity: .warning)] : []
+        if store.usage == nil {
+            // 还没有任何数据：两种模式都显示状态，保证出错时能看见
+            columns = [.init(value: stale ? "⚠︎" : "…", label: "CLAUDE", severity: nil)]
         } else {
-            columns = [.init(value: store.lastError == nil ? "…" : "⚠︎", label: "CLAUDE", severity: nil)]
+            switch settings.barMode {
+            case .ringsAndNumbers:
+                compactLines = [
+                    .init(label: s.compactFiveHour, value: Fmt.percent(fiveHour), severity: store.severity(fiveHour)),
+                    .init(label: s.compactWeek, value: Fmt.percent(week), severity: store.severity(week)),
+                ]
+                columns = staleBadge
+            case .ringsOnly:
+                columns = staleBadge
+            }
         }
-        button.image = MenuBarImage.make(columns: columns)
-        button.toolTip = s.appTitle
+        button.image = MenuBarImage.make(rings: rings, compactLines: compactLines, columns: columns)
+        var tooltip = s.barTooltip(fiveHour: Fmt.percent(fiveHour), week: Fmt.percent(week))
+        if let err = store.lastError { tooltip += "\n⚠︎ " + s.describe(err) }
+        button.toolTip = tooltip
     }
 
     /// 调试用：设置环境变量 CLAUDE_USAGE_SNAPSHOT=<png 路径> 启动时，把面板和菜单栏图标渲染成图片后退出
     private func writeSnapshotIfRequested() {
         guard let path = ProcessInfo.processInfo.environment["CLAUDE_USAGE_SNAPSHOT"] else { return }
         for (suffix, scheme) in [("light", ColorScheme.light), ("dark", ColorScheme.dark)] {
-            let view = PopoverView(store: store, language: language, openWeb: {}, quit: {})
+            let view = PopoverView(store: store, settings: settings, openWeb: {}, quit: {})
                 .background(scheme == .dark ? Color(white: 0.16) : Color(white: 0.96))
                 .environment(\.colorScheme, scheme)
             let renderer = ImageRenderer(content: view)
@@ -814,8 +939,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 do { try png.write(to: URL(fileURLWithPath: "\(path)-\(suffix).png")) }
                 catch { FileHandle.standardError.write("snapshot 写入失败：\(error)\n".data(using: .utf8)!) }
             }
+            writeBarSnapshot(to: "\(path)-bar-\(suffix).png", dark: scheme == .dark)
         }
         NSApp.terminate(nil)
+    }
+
+    /// 把当前菜单栏图标按指定深浅色画到纯色底上，放大导出，方便检查细节
+    private func writeBarSnapshot(to path: String, dark: Bool) {
+        guard let image = statusItem.button?.image else { return }
+        let scale: CGFloat = 4
+        let size = NSSize(width: image.size.width * scale, height: image.size.height * scale)
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width), pixelsHigh: Int(size.height),
+                                         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                         colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        NSAppearance(named: dark ? .darkAqua : .aqua)?.performAsCurrentDrawingAppearance {
+            (dark ? NSColor(white: 0.17, alpha: 1) : NSColor(white: 0.93, alpha: 1)).setFill()
+            NSRect(origin: .zero, size: size).fill()
+            image.draw(in: NSRect(origin: .zero, size: size))
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        do { try rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path)) }
+        catch { FileHandle.standardError.write("snapshot 写入失败：\(error)\n".data(using: .utf8)!) }
     }
 
     @objc private func togglePopover() {
@@ -834,7 +980,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             popover.contentViewController?.view.window?.makeKey()
+            startOutsideClickMonitor()
         }
+    }
+
+    /// 全局监听只收到发往其他 App 的事件：点本 App 的状态栏按钮仍走 togglePopover，点面板内部不受影响
+    private func startOutsideClickMonitor() {
+        guard outsideClickMonitor == nil else { return }
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
+            DispatchQueue.main.async { self?.popover.performClose(nil) }
+        }
+    }
+
+    private func stopOutsideClickMonitor() {
+        if let monitor = outsideClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            outsideClickMonitor = nil
+        }
+    }
+
+    /// 无论面板因何关闭（点外面、Esc、再点图标、点“网页详情”），都摘掉监听，避免泄漏和误关下一次打开的面板
+    nonisolated func popoverDidClose(_ notification: Notification) {
+        MainActor.assumeIsolated { stopOutsideClickMonitor() }
     }
 }
 
