@@ -715,7 +715,8 @@ enum BarStyle {
     static let centeredValueBaselineY: CGFloat = 4   // 没有标签的列（如 ⚠︎）垂直居中
     // 紧凑模式：两行“标签 数值”，标签左对齐、数值右对齐
     static let compactFont = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .semibold)
-    static let compactLabelValueGap: CGFloat = 5
+    static let compactRingGap: CGFloat = 2.5      // 圆环与文字之间，收紧让图形和文字读成一个整体
+    static let compactLabelValueGap: CGFloat = 3
     static let compactTopBaselineY: CGFloat = 10.5
     static let compactBottomBaselineY: CGFloat = 0.5
 }
@@ -756,7 +757,7 @@ enum MenuBarImage {
         let compactLabelWidth = ceil(compactLines.map { ($0.label as NSString).size(withAttributes: compactAttrs).width }.max() ?? 0)
         let compactValueWidth = ceil(compactLines.map { ($0.value as NSString).size(withAttributes: compactAttrs).width }.max() ?? 0)
         let compactWidth = compactLines.isEmpty ? 0
-            : BarStyle.ringGap + compactLabelWidth + BarStyle.compactLabelValueGap + compactValueWidth
+            : BarStyle.compactRingGap + compactLabelWidth + BarStyle.compactLabelValueGap + compactValueWidth
         let total = BarStyle.sidePadding * 2 + BarStyle.ringBoxSize + compactWidth + columnsWidth
 
         let image = NSImage(size: NSSize(width: total, height: BarStyle.height), flipped: false) { _ in
@@ -767,7 +768,7 @@ enum MenuBarImage {
                     percent: rings.fiveHour, color: rings.fiveHourSeverity.nsColor)
 
             if !compactLines.isEmpty {
-                let labelX = BarStyle.sidePadding + BarStyle.ringBoxSize + BarStyle.ringGap
+                let labelX = BarStyle.sidePadding + BarStyle.ringBoxSize + BarStyle.compactRingGap
                 let valueRight = labelX + compactLabelWidth + BarStyle.compactLabelValueGap + compactValueWidth
                 for (line, y) in zip(compactLines, [BarStyle.compactTopBaselineY, BarStyle.compactBottomBaselineY]) {
                     let label = NSAttributedString(string: line.label, attributes: [
