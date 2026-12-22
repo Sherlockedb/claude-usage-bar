@@ -36,7 +36,8 @@ enum Palette {
 struct Credentials: Decodable {
     struct OAuth: Decodable {
         let accessToken: String
-        let expiresAt: Double?          // 毫秒时间戳
+        let expiresAt: Double?          // 访问 token 过期时间，毫秒时间戳
+        let refreshTokenExpiresAt: Double?   // refresh token 过期时间，毫秒时间戳；过了就只能重新 /login
         let subscriptionType: String?
     }
     let claudeAiOauth: OAuth
@@ -106,7 +107,8 @@ struct UsageResponse: Decodable {
 enum UsageError: Error {
     case keychainUnavailable(Int32)
     case credentialsMalformed
-    case tokenExpired
+    case tokenExpired     // 访问 token 过期，跑一次 claude 会自动换新
+    case loginExpired     // refresh token 也过期，必须重新登录
     case http(Int)
     case network(String?)   // nil 表示没有 HTTP 响应
     case decode(String)
@@ -259,6 +261,12 @@ struct Strings {
         case .tokenExpired:
             return t("token 已过期：在终端随便跑一次 claude 即可自动刷新",
                      "Token expired. Run claude once in a terminal to refresh it.")
+        case .loginExpired:
+            return t("登录已失效：在终端运行 claude 并执行 /login 重新登录",
+                     "Login expired. Run claude in a terminal and use /login to sign in again.")
+        case .http(403):
+            return t("无权访问用量（403）：订阅可能已失效，或已不在该团队中",
+                     "No access to usage (403). Your subscription may have ended or you may have left the team.")
         case .http(401):
             return t("认证失败（401）：在终端跑一次 claude 刷新登录",
                      "Authentication failed (401). Run claude in a terminal to refresh your login.")
@@ -299,6 +307,11 @@ enum UsageClient {
         }
         guard let creds = try? JSONDecoder().decode(Credentials.self, from: data) else {
             throw UsageError.credentialsMalformed
+        }
+        // 只判断、不刷新：刷新会轮换 refresh token，可能把 Claude Code 挤下线
+        if let refreshMs = creds.claudeAiOauth.refreshTokenExpiresAt,
+           Date(timeIntervalSince1970: refreshMs / 1000) < Date() {
+            throw UsageError.loginExpired
         }
         if let expiresMs = creds.claudeAiOauth.expiresAt,
            Date(timeIntervalSince1970: expiresMs / 1000) < Date() {
