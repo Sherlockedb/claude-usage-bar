@@ -2,7 +2,7 @@
 
 在 macOS 菜单栏显示 Claude 套餐用量：用量环（外环本周、中心实心饼图 5 小时）+ 两行小字“5H / WK 百分比”，也可以切换成只显示圆环；悬停提示会说明外环和中心的含义。点开是 SwiftUI 弹出面板：各额度卡片（进度条、倒计时、重置时间）、本周额度去向（Claude Code / Chats 等）、超额用量开关。
 
-- 数据：读取 Claude Code 存在钥匙串里的登录信息（`Claude Code-credentials`），请求 `https://api.anthropic.com/api/oauth/usage`。这是非公开接口，字段可能随时变动。
+- 数据：读取 Claude Code 存在钥匙串里的登录信息（`Claude Code-credentials`），请求 `https://api.anthropic.com/api/oauth/usage`。这是非公开接口，字段可能随时变动。席位类型（Standard / Premium）另从 `https://api.anthropic.com/api/oauth/profile` 读取 `seat_tier`（同样非公开），只解析这一个字段，每天最多请求一次；取不到时只显示套餐名。
 - 每 5 分钟刷新一次，菜单里可以“立即刷新”（⌘R）。
 - 超过接口给的 warning / critical 阈值时，百分比显示为橙色 / 红色。
 - 设置（面板底部齿轮菜单，即时生效并记住选择）：

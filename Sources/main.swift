@@ -10,6 +10,7 @@ import SwiftUI
 
 enum Config {
     static let usageURL = URL(string: "https://api.anthropic.com/api/oauth/usage")!
+    static let profileURL = URL(string: "https://api.anthropic.com/api/oauth/profile")!   // 只用来取席位类型，同样是非公开接口
     static let webUsageURL = URL(string: "https://claude.ai/settings/usage")!
     static let keychainService = "Claude Code-credentials"
     static let betaHeader = "oauth-2025-04-20"
@@ -20,6 +21,8 @@ enum Config {
     static let fallbackCriticalPercent = 90.0
     static let popoverWidth: CGFloat = 320
     static let minSecondsBetweenOpenRefresh: TimeInterval = 60   // 打开面板时最多每分钟刷新一次
+    static let profileRefreshIntervalSeconds: TimeInterval = 86_400   // 席位类型很少变，成功后一天刷新一次
+    static let profileRetryAfterFailureSeconds: TimeInterval = 3_600  // 失败后一小时再试，避免每 5 分钟打一次
 }
 
 enum Palette {
@@ -37,6 +40,15 @@ struct Credentials: Decodable {
         let subscriptionType: String?
     }
     let claudeAiOauth: OAuth
+}
+
+/// /api/oauth/profile 还会返回邮箱、姓名、组织名等，这里刻意只声明 seat_tier，其余字段不解析、不保存
+struct ProfileResponse: Decodable {
+    struct Organization: Decodable {
+        let seatTier: String?
+        enum CodingKeys: String, CodingKey { case seatTier = "seat_tier" }
+    }
+    let organization: Organization?
 }
 
 struct UsageWindow: Decodable {
@@ -297,6 +309,21 @@ enum UsageClient {
 
     /// 在后台队列执行，completion 也在后台回调
     static func fetch(completion: @escaping (Result<(UsageResponse, String?), Error>) -> Void) {
+        get(Config.usageURL, as: UsageResponse.self) { result in
+            completion(result.map { usage, oauth in (usage, oauth.subscriptionType) })
+        }
+    }
+
+    /// 席位类型，如 team_standard / team_premium；接口没有该字段时为 nil
+    static func fetchSeatTier(completion: @escaping (Result<String?, Error>) -> Void) {
+        get(Config.profileURL, as: ProfileResponse.self) { result in
+            completion(result.map { profile, _ in profile.organization?.seatTier })
+        }
+    }
+
+    /// 读凭据 + 带 OAuth 头 GET + 解码；在后台队列执行，completion 也在后台回调
+    private static func get<T: Decodable>(_ url: URL, as type: T.Type,
+                                          completion: @escaping (Result<(T, Credentials.OAuth), Error>) -> Void) {
         DispatchQueue.global(qos: .utility).async {
             let oauth: Credentials.OAuth
             do {
@@ -305,7 +332,7 @@ enum UsageClient {
                 completion(.failure(error))
                 return
             }
-            var request = URLRequest(url: Config.usageURL, timeoutInterval: Config.requestTimeoutSeconds)
+            var request = URLRequest(url: url, timeoutInterval: Config.requestTimeoutSeconds)
             request.setValue("Bearer \(oauth.accessToken)", forHTTPHeaderField: "Authorization")
             request.setValue(Config.betaHeader, forHTTPHeaderField: "anthropic-beta")
             request.setValue(Config.userAgent, forHTTPHeaderField: "User-Agent")
@@ -324,8 +351,8 @@ enum UsageClient {
                     return
                 }
                 do {
-                    let usage = try JSONDecoder().decode(UsageResponse.self, from: data)
-                    completion(.success((usage, oauth.subscriptionType)))
+                    let decoded = try JSONDecoder().decode(T.self, from: data)
+                    completion(.success((decoded, oauth)))
                 } catch {
                     completion(.failure(UsageError.decode(error.localizedDescription)))
                 }
@@ -352,6 +379,9 @@ enum Severity {
 final class UsageStore: ObservableObject {
     @Published private(set) var usage: UsageResponse?
     @Published private(set) var plan: String?
+    @Published private(set) var seatTier: String?
+    private var nextProfileFetch = Date.distantPast
+    private var isLoadingProfile = false
     @Published private(set) var lastError: Error?   // 原始错误；文案在渲染时按当前语言生成
     @Published private(set) var lastUpdated: Date?
     @Published private(set) var isLoading = false
@@ -376,6 +406,28 @@ final class UsageStore: ObservableObject {
                 }
                 self.isLoading = false
                 self.onChange?()
+            }
+        }
+        refreshSeatTierIfDue()
+    }
+
+    /// 席位类型只是锦上添花：失败时保留上次的值（或不显示），不进错误横幅，也不影响用量
+    private func refreshSeatTierIfDue() {
+        guard !isLoadingProfile, Date() >= nextProfileFetch else { return }
+        isLoadingProfile = true
+        UsageClient.fetchSeatTier { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                switch result {
+                case .success(let tier):
+                    self.seatTier = tier
+                    self.nextProfileFetch = Date().addingTimeInterval(Config.profileRefreshIntervalSeconds)
+                case .failure(let error):
+                    // 只记录错误类别（UsageError 的 case 不含 token 等敏感信息），稍后重试
+                    FileHandle.standardError.write("seat tier fetch failed: \(error)\n".data(using: .utf8)!)
+                    self.nextProfileFetch = Date().addingTimeInterval(Config.profileRetryAfterFailureSeconds)
+                }
+                self.isLoadingProfile = false
             }
         }
     }
@@ -439,9 +491,23 @@ enum Fmt {
 
     static func time(_ d: Date) -> String { timeOnly.string(from: d) }
 
-    static func planName(_ raw: String?) -> String? {
+    /// "team" + "team_standard" → "Team · Standard"；没有席位信息时只显示套餐
+    static func planName(_ raw: String?, seatTier: String? = nil) -> String? {
         guard let raw = raw, !raw.isEmpty else { return nil }
-        return raw.prefix(1).uppercased() + raw.dropFirst()
+        let plan = titleCase(raw)
+        guard let tier = seatTier.map({ seatName($0, plan: raw) }), !tier.isEmpty, tier != plan else { return plan }
+        return "\(plan) · \(tier)"
+    }
+
+    /// 去掉与套餐重复的前缀（team_standard → standard），其余下划线分词后首字母大写；未知值也能原样可读地显示
+    private static func seatName(_ raw: String, plan: String) -> String {
+        let prefix = plan.lowercased() + "_"
+        let core = raw.lowercased().hasPrefix(prefix) ? String(raw.dropFirst(prefix.count)) : raw
+        return titleCase(core)
+    }
+
+    private static func titleCase(_ raw: String) -> String {
+        raw.split(separator: "_").map { $0.prefix(1).uppercased() + $0.dropFirst() }.joined(separator: " ")
     }
 }
 
@@ -577,7 +643,7 @@ struct PopoverView: View {
                 .stroke(Color(nsColor: Palette.brand), style: StrokeStyle(lineWidth: 2.6, lineCap: .round))
                 .frame(width: 20, height: 20)
             Text(s.appTitle).font(.system(size: 14, weight: .semibold))
-            if let plan = Fmt.planName(store.plan) {
+            if let plan = Fmt.planName(store.plan, seatTier: store.seatTier) {
                 Text(plan)
                     .font(.system(size: 10, weight: .semibold))
                     .padding(.horizontal, 7).padding(.vertical, 2)
