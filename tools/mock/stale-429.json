@@ -1,0 +1,34 @@
+{
+  "plan": "team",
+  "seat_tier": "team_standard",
+  "http_status": 429,
+  "usage": {
+    "five_hour": {
+      "utilization": 11,
+      "resets_at": "+293m"
+    },
+    "seven_day": {
+      "utilization": 42,
+      "resets_at": "+3060m"
+    },
+    "meter": {
+      "warning": 75,
+      "critical": 90
+    },
+    "seven_day_breakdown": {
+      "rows": [
+        {
+          "display_name": "Claude Code",
+          "percent_of_limit": 38
+        },
+        {
+          "display_name": "Chats",
+          "percent_of_limit": 4
+        }
+      ]
+    },
+    "extra_usage": {
+      "is_enabled": false
+    }
+  }
+}

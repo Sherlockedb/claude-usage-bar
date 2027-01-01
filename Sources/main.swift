@@ -22,6 +22,7 @@ enum Config {
     static let popoverWidth: CGFloat = 320
     static let minSecondsBetweenOpenRefresh: TimeInterval = 60   // 打开面板时最多每分钟刷新一次
     static let profileRefreshIntervalSeconds: TimeInterval = 86_400   // 席位类型很少变，成功后一天刷新一次
+    static let mockPathVariable = "CLAUDE_USAGE_MOCK"       // 开发用：指向 JSON 时不读钥匙串、不发请求、不碰缓存
     static let profileRetryAfterFailureSeconds: TimeInterval = 3_600  // 失败后一小时再试，避免每 5 分钟打一次
 }
 
@@ -59,7 +60,7 @@ struct ProfileResponse: Decodable {
     let organization: Organization?
 }
 
-struct UsageWindow: Decodable {
+struct UsageWindow: Codable {
     let utilization: Double?
     let resetsAt: String?
     enum CodingKeys: String, CodingKey {
@@ -68,12 +69,12 @@ struct UsageWindow: Decodable {
     }
 }
 
-struct Meter: Decodable {
+struct Meter: Codable {
     let warning: Double?
     let critical: Double?
 }
 
-struct BreakdownRow: Decodable {
+struct BreakdownRow: Codable {
     let displayName: String
     let percentOfLimit: Double?
     enum CodingKeys: String, CodingKey {
@@ -82,16 +83,16 @@ struct BreakdownRow: Decodable {
     }
 }
 
-struct Breakdown: Decodable {
+struct Breakdown: Codable {
     let rows: [BreakdownRow]?
 }
 
-struct ExtraUsage: Decodable {
+struct ExtraUsage: Codable {
     let isEnabled: Bool?
     enum CodingKeys: String, CodingKey { case isEnabled = "is_enabled" }
 }
 
-struct UsageResponse: Decodable {
+struct UsageResponse: Codable {
     let fiveHour: UsageWindow?
     let sevenDay: UsageWindow?
     let sevenDayOpus: UsageWindow?
@@ -356,6 +357,10 @@ enum UsageClient {
 
     /// 在后台队列执行，completion 也在后台回调
     static func fetch(completion: @escaping (Result<(UsageResponse, String?), Error>) -> Void) {
+        if let path = MockFixture.path {
+            completion(Result { let mock = try MockFixture.load(path); return (try mock.response(), mock.plan) })
+            return
+        }
         get(Config.usageURL, as: UsageResponse.self) { result in
             completion(result.map { usage, oauth in (usage, oauth.subscriptionType) })
         }
@@ -363,6 +368,10 @@ enum UsageClient {
 
     /// 席位类型，如 team_standard / team_premium；接口没有该字段时为 nil
     static func fetchSeatTier(completion: @escaping (Result<String?, Error>) -> Void) {
+        if let path = MockFixture.path {
+            completion(Result { try MockFixture.load(path).seatTier })
+            return
+        }
         get(Config.profileURL, as: ProfileResponse.self) { result in
             completion(result.map { profile, _ in profile.organization?.seatTier })
         }
@@ -408,6 +417,95 @@ enum UsageClient {
     }
 }
 
+// MARK: - 本地缓存与开发用模拟数据
+
+/// 上次成功的用量，重启后先显示它。只含用量、套餐和席位，绝不包含 token
+struct CacheEntry: Codable {
+    let usage: UsageResponse
+    let plan: String?
+    let seatTier: String?
+    let savedAt: Date
+    let seatTierFetchedAt: Date?
+}
+
+enum UsageCache {
+    private static let directoryPermissions = 0o700
+    private static let filePermissions = 0o600
+
+    private static func fileURL() throws -> URL {
+        try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+            .appendingPathComponent("ClaudeUsageBar", isDirectory: true)
+            .appendingPathComponent("usage-cache.json")
+    }
+
+    /// 没有缓存或读取失败都返回 nil，照常走网络
+    static func load() -> CacheEntry? {
+        do {
+            let url = try fileURL()
+            guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+            return try JSONDecoder().decode(CacheEntry.self, from: Data(contentsOf: url))
+        } catch {
+            FileHandle.standardError.write("用量缓存读取失败，忽略：\(error)\n".data(using: .utf8)!)
+            return nil
+        }
+    }
+
+    static func save(_ entry: CacheEntry) {
+        do {
+            let url = try fileURL()
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: directoryPermissions])
+            try JSONEncoder().encode(entry).write(to: url, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: filePermissions], ofItemAtPath: url.path)
+        } catch {
+            FileHandle.standardError.write("用量缓存写入失败：\(error)\n".data(using: .utf8)!)
+        }
+    }
+}
+
+/// 模拟数据文件。只有 usage：请求成功；只有 http_status：请求失败；两者都有：已有旧数据、但刷新失败
+struct MockFixture: Decodable {
+    let plan: String?
+    let seatTier: String?
+    let usage: UsageResponse?
+    let httpStatus: Int?
+    enum CodingKeys: String, CodingKey {
+        case plan, usage
+        case seatTier = "seat_tier"
+        case httpStatus = "http_status"
+    }
+
+    static let path = ProcessInfo.processInfo.environment[Config.mockPathVariable]
+
+    static func load(_ path: String) throws -> MockFixture {
+        do {
+            let raw = try String(contentsOfFile: path, encoding: .utf8)
+            return try JSONDecoder().decode(MockFixture.self, from: Data(try resolvingRelativeTimes(raw).utf8))
+        } catch {
+            throw UsageError.decode("mock: \(error)")
+        }
+    }
+
+    /// "+90m" 换成 90 分钟后的时刻，这样倒计时不会随日期过期
+    private static func resolvingRelativeTimes(_ raw: String) throws -> String {
+        let pattern = try NSRegularExpression(pattern: "\"\\+(\\d+)m\"")
+        var result = raw
+        for match in pattern.matches(in: raw, range: NSRange(raw.startIndex..., in: raw)).reversed() {
+            guard let whole = Range(match.range, in: raw), let digits = Range(match.range(at: 1), in: raw),
+                  let minutes = Double(raw[digits]) else { continue }
+            let time = ISO8601DateFormatter().string(from: Date().addingTimeInterval(minutes * 60))
+            result.replaceSubrange(whole, with: "\"\(time)\"")
+        }
+        return result
+    }
+
+    func response() throws -> UsageResponse {
+        if let status = httpStatus { throw UsageError.http(status) }
+        guard let usage = usage else { throw UsageError.decode("mock: usage missing") }
+        return usage
+    }
+}
+
 // MARK: - 状态
 
 enum Severity {
@@ -428,12 +526,45 @@ final class UsageStore: ObservableObject {
     @Published private(set) var plan: String?
     @Published private(set) var seatTier: String?
     private var nextProfileFetch = Date.distantPast
+    private var seatTierFetchedAt: Date?
     private var isLoadingProfile = false
     @Published private(set) var lastError: Error?   // 原始错误；文案在渲染时按当前语言生成
     @Published private(set) var lastUpdated: Date?
     @Published private(set) var isLoading = false
 
     var onChange: (() -> Void)?
+
+    /// 启动：先恢复上次的数据；数据还在一个刷新周期内就不再请求，避免反复重启触发限流
+    func start() {
+        if let path = MockFixture.path {
+            if let mock = try? MockFixture.load(path), mock.httpStatus != nil, let usage = mock.usage {   // 文件有问题时由 refresh 报错
+                usageRestored(from: CacheEntry(usage: usage, plan: mock.plan, seatTier: mock.seatTier, savedAt: Date(), seatTierFetchedAt: nil))
+            }
+            refresh()
+            return
+        }
+        guard let entry = UsageCache.load() else { return refresh() }
+        usageRestored(from: entry)
+        let age = Date().timeIntervalSince(entry.savedAt)
+        if age < 0 || age >= Config.refreshIntervalSeconds { refresh() }   // age < 0：系统时间被调过，缓存时间不可信
+        onChange?()
+    }
+
+    private func usageRestored(from entry: CacheEntry) {
+        usage = entry.usage
+        plan = entry.plan
+        seatTier = entry.seatTier
+        lastUpdated = entry.savedAt
+        seatTierFetchedAt = entry.seatTierFetchedAt
+        if let fetched = entry.seatTierFetchedAt, fetched <= Date() {
+            nextProfileFetch = fetched.addingTimeInterval(Config.profileRefreshIntervalSeconds)
+        }
+    }
+
+    private func saveCache() {
+        guard MockFixture.path == nil, let usage = usage, let savedAt = lastUpdated else { return }
+        UsageCache.save(CacheEntry(usage: usage, plan: plan, seatTier: seatTier, savedAt: savedAt, seatTierFetchedAt: seatTierFetchedAt))
+    }
 
     func refresh() {
         guard !isLoading else { return }   // 防止重复点击并发请求
@@ -447,6 +578,7 @@ final class UsageStore: ObservableObject {
                     self.plan = plan
                     self.lastError = nil
                     self.lastUpdated = Date()
+                    self.saveCache()
                 case .failure(let error):
                     // 保留上一次成功的数据，只显示错误
                     self.lastError = error
@@ -468,6 +600,8 @@ final class UsageStore: ObservableObject {
                 switch result {
                 case .success(let tier):
                     self.seatTier = tier
+                    self.seatTierFetchedAt = Date()
+                    self.saveCache()
                     self.nextProfileFetch = Date().addingTimeInterval(Config.profileRefreshIntervalSeconds)
                 case .failure(let error):
                     // 只记录错误类别（UsageError 的 case 不含 token 等敏感信息），稍后重试
@@ -545,7 +679,10 @@ enum Fmt {
         return sameDay ? s.today(timeOnly.string(from: date)) : dayAndTime(s).string(from: date)
     }
 
-    static func time(_ d: Date) -> String { timeOnly.string(from: d) }
+    /// 当天只显示时间；更早的（如重启后恢复的缓存）带上日期
+    static func updatedTime(_ d: Date, now: Date, _ s: Strings) -> String {
+        Calendar.current.isDate(d, inSameDayAs: now) ? timeOnly.string(from: d) : dayAndTime(s).string(from: d)
+    }
 
     /// "team" + "team_standard" → "Team · Standard"；没有席位信息时只显示套餐
     static func planName(_ raw: String?, seatTier: String? = nil) -> String? {
@@ -853,7 +990,7 @@ struct PopoverView: View {
     private func footer(_ s: Strings) -> some View {
         HStack(spacing: 2) {
             if let t = store.lastUpdated {
-                Text(s.updatedAt(Fmt.time(t)))
+                Text(s.updatedAt(Fmt.updatedTime(t, now: Date(), s)))
                     .font(.system(size: 11))
                     .foregroundStyle(.tertiary)
             }
@@ -1142,7 +1279,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         settings.onChange = { [weak self] in self?.updateStatusItem() }
         updateStatusItem()
-        store.refresh()
+        store.start()
         timer = Timer.scheduledTimer(withTimeInterval: Config.refreshIntervalSeconds, repeats: true) { [weak self] _ in
             self?.store.refresh()
         }

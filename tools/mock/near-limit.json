@@ -1,0 +1,41 @@
+{
+  "plan": "team",
+  "seat_tier": "team_standard",
+  "usage": {
+    "five_hour": {
+      "utilization": 100,
+      "resets_at": "+293m"
+    },
+    "seven_day": {
+      "utilization": 78,
+      "resets_at": "+3060m"
+    },
+    "meter": {
+      "warning": 75,
+      "critical": 90
+    },
+    "seven_day_breakdown": {
+      "rows": [
+        {
+          "display_name": "Claude Code",
+          "percent_of_limit": 70
+        },
+        {
+          "display_name": "Chats",
+          "percent_of_limit": 8
+        },
+        {
+          "display_name": "Cowork",
+          "percent_of_limit": 0
+        },
+        {
+          "display_name": "Other",
+          "percent_of_limit": 0
+        }
+      ]
+    },
+    "extra_usage": {
+      "is_enabled": false
+    }
+  }
+}

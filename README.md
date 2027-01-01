@@ -9,6 +9,7 @@
   - 语言：默认跟随系统（系统首选语言是中文就用中文，否则英文），可切换“跟随系统 / 中文 / English”。
   - 菜单栏：“圆环 + 数字”（默认，两行小字 本周 / 5时）、“仅圆环”或“C 标记 + 数字”（两行 本周 / 5时，行首的 C 按用量显示橙 / 黄 / 红）。最近一次刷新失败时，图标旁会显示 ⚠︎。
   - 面板：“横条卡片”（默认）或“双环仪表”（顶部为 本周 / 5 小时两个大圆环），其余布局相同。可以和菜单栏样式任意搭配。
+- 上次成功的用量缓存在 `~/Library/Application Support/ClaudeUsageBar/usage-cache.json`（只含用量、套餐和席位，不含 token，权限 600）。重启后先显示缓存，5 分钟内的缓存不再重复请求。
 - token 只在内存里用，不打印、不落盘；过期时不会自己刷新（避免把 Claude Code 登录挤掉），在终端跑一次 `claude` 就行。
 
 ## 构建与运行
@@ -21,5 +22,7 @@
 App 图标由 `tools/make_icon.swift` 在构建时生成。光芒标志是自绘的，不是官方 logo。
 
 开机自启：系统设置 → 通用 → 登录项，把 `/Applications/Claude Usage.app` 加进去。
+
+开发时用模拟数据，不读钥匙串、不发请求：`CLAUDE_USAGE_MOCK=tools/mock/near-limit.json`。现有 `normal`（正常）、`near-limit`（黄 / 红）、`stale-429`（有旧数据但刷新失败）、`empty-429`（没有数据且失败）；`resets_at` 可以写成 `"+90m"` 表示 90 分钟后。
 
 调试：`CLAUDE_USAGE_SNAPSHOT=/tmp/x "build.noindex/Claude Usage.app/Contents/MacOS/ClaudeUsageBar"` 会把面板渲染成 `/tmp/x-light.png`、`/tmp/x-dark.png`，并把菜单栏图标放大 4 倍渲染成 `/tmp/x-bar-light.png`、`/tmp/x-bar-dark.png` 后退出；加 `-languagePreference en`（或 `zh` / `system`）、`-barDisplayMode ringsOnly`（或 `ringsAndNumbers` / `coloredMarks`）、`-panelStyle gauges`（或 `bars`）可临时指定，不会写入设置。
