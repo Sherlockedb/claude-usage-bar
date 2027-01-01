@@ -14,7 +14,11 @@ enum Config {
     static let webUsageURL = URL(string: "https://claude.ai/settings/usage")!
     static let keychainService = "Claude Code-credentials"
     static let betaHeader = "oauth-2025-04-20"
-    static let userAgent = "claude-usage-bar/0.2"
+    /// 版本号只在 build.sh 里维护，运行时从 Info.plist 读；直接运行裸二进制时没有 Info.plist
+    static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
+    static let commitKey = "GitCommit"            // 以下两项由 build.sh 写入 Info.plist
+    static let repositoryURLKey = "RepositoryURL"
+    static let userAgent = "claude-usage-bar/\(version)"
     static let refreshIntervalSeconds: TimeInterval = 300   // 5 分钟拉一次，避免频繁请求
     static let requestTimeoutSeconds: TimeInterval = 15
     static let fallbackWarningPercent = 75.0                // 接口没给 meter 阈值时的兜底
@@ -227,6 +231,8 @@ struct Strings {
     func updatedAt(_ time: String) -> String { t("更新于 \(time)", "Updated \(time)") }
     var webDetails: String { t("网页详情", "Details") }
     var quit: String { t("退出", "Quit") }
+    var aboutMenuItem: String { t("关于 Claude Usage…", "About Claude Usage…") }
+    var aboutDisclaimer: String { t("非官方应用，与 Anthropic 无关。", "Unofficial. Not affiliated with Anthropic.") }
     var settingsHelp: String { t("设置", "Settings") }
     var languageSection: String { t("语言", "Language") }
     var barModeSection: String { t("菜单栏", "Menu bar") }
@@ -867,7 +873,9 @@ struct PopoverView: View {
     @ObservedObject var store: UsageStore
     @ObservedObject var settings: AppSettings
     let openWeb: () -> Void
+    let showAbout: () -> Void
     let quit: () -> Void
+    var isSnapshot = false   // ImageRenderer 画不了 Menu（会变成占位符），截图时只画齿轮图标
 
     var body: some View {
         let s = settings.strings
@@ -995,7 +1003,11 @@ struct PopoverView: View {
                     .foregroundStyle(.tertiary)
             }
             Spacer()
-            settingsMenu(s)
+            if isSnapshot {
+                Image(systemName: "gearshape").font(.system(size: 12)).padding(.horizontal, 6)
+            } else {
+                settingsMenu(s)
+            }
             FooterButton(title: s.webDetails, icon: "safari", action: openWeb)
             FooterButton(title: s.quit, icon: "power", action: quit)
         }
@@ -1028,6 +1040,8 @@ struct PopoverView: View {
                 } label: { EmptyView() }
                 .pickerStyle(.inline)
             }
+            Divider()
+            Button(s.aboutMenuItem, action: showAbout)
         } label: {
             Image(systemName: "gearshape").font(.system(size: 12))
         }
@@ -1267,6 +1281,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self?.popover.performClose(nil)
                 NSWorkspace.shared.open(Config.webUsageURL)
             },
+            showAbout: { [weak self] in
+                self?.popover.performClose(nil)
+                self?.showAboutPanel()
+            },
             quit: { NSApp.terminate(nil) }
         ))
         // 让面板尺寸跟随 SwiftUI 内容变化；否则面板停留在启动时（还没数据）的高度，内容从顶部被裁掉
@@ -1287,6 +1305,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         appearanceObservation = NSApp.observe(\.effectiveAppearance) { [weak self] _, _ in
             DispatchQueue.main.async { self?.updateStatusItem() }
         }
+    }
+
+    /// 系统标准关于窗口；图标、名称和版权由系统从 Info.plist 读取
+    private func showAboutPanel() {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .center
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize), .foregroundColor: NSColor.labelColor, .paragraphStyle: paragraph]
+        let credits = NSMutableAttributedString(string: settings.strings.aboutDisclaimer, attributes: attributes)
+        // 构建时没填仓库地址就不显示链接
+        if let address = Bundle.main.object(forInfoDictionaryKey: Config.repositoryURLKey) as? String,
+           let url = URL(string: address), url.scheme == "https" {
+            credits.append(NSAttributedString(string: "\n", attributes: attributes))
+            credits.append(NSAttributedString(string: address, attributes: attributes.merging([.link: url]) { $1 }))
+        }
+        var options: [NSApplication.AboutPanelOptionKey: Any] = [.credits: credits, .applicationVersion: Config.version]
+        options[.version] = Bundle.main.object(forInfoDictionaryKey: Config.commitKey) as? String ?? ""
+        NSApp.activate(ignoringOtherApps: true)   // accessory 应用不会自动激活，否则窗口会被其他 App 挡住
+        NSApp.orderFrontStandardAboutPanel(options: options)
     }
 
     private func updateStatusItem() {
@@ -1335,7 +1372,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func writeSnapshotIfRequested() {
         guard let path = ProcessInfo.processInfo.environment["CLAUDE_USAGE_SNAPSHOT"] else { return }
         for (suffix, scheme) in [("light", ColorScheme.light), ("dark", ColorScheme.dark)] {
-            let view = PopoverView(store: store, settings: settings, openWeb: {}, quit: {})
+            let view = PopoverView(store: store, settings: settings, openWeb: {}, showAbout: {}, quit: {}, isSnapshot: true)
                 .background(scheme == .dark ? Color(white: 0.16) : Color(white: 0.96))
                 .environment(\.colorScheme, scheme)
             let renderer = ImageRenderer(content: view)

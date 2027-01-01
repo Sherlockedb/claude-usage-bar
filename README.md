@@ -1,28 +1,73 @@
-# claude-usage-bar
+# Claude Usage Bar
 
-在 macOS 菜单栏显示 Claude 套餐用量：用量环（外环本周、中心实心饼图 5 小时）+ 两行小字“本周 / 5时 百分比”（英文界面为 7d / 5h），也可以切换成只显示圆环；悬停提示会说明外环和中心的含义。点开是 SwiftUI 弹出面板：各额度卡片（进度条、倒计时、重置时间）、本周额度去向（Claude Code / Chats 等）、超额用量开关。
+English | [简体中文](README.zh-CN.md)
 
-- 数据：读取 Claude Code 存在钥匙串里的登录信息（`Claude Code-credentials`），请求 `https://api.anthropic.com/api/oauth/usage`。这是非公开接口，字段可能随时变动。席位类型（Standard / Premium）另从 `https://api.anthropic.com/api/oauth/profile` 读取 `seat_tier`（同样非公开），只解析这一个字段，每天最多请求一次；取不到时只显示套餐名。
-- 每 5 分钟刷新一次，菜单里可以“立即刷新”（⌘R）。
-- 超过接口给的 warning / critical 阈值时，百分比显示为橙色 / 红色。
-- 设置（面板底部齿轮菜单，即时生效并记住选择）：
-  - 语言：默认跟随系统（系统首选语言是中文就用中文，否则英文），可切换“跟随系统 / 中文 / English”。
-  - 菜单栏：“圆环 + 数字”（默认，两行小字 本周 / 5时）、“仅圆环”或“C 标记 + 数字”（两行 本周 / 5时，行首的 C 按用量显示橙 / 黄 / 红）。最近一次刷新失败时，图标旁会显示 ⚠︎。
-  - 面板：“横条卡片”（默认）或“双环仪表”（顶部为 本周 / 5 小时两个大圆环），其余布局相同。可以和菜单栏样式任意搭配。
-- 上次成功的用量缓存在 `~/Library/Application Support/ClaudeUsageBar/usage-cache.json`（只含用量、套餐和席位，不含 token，权限 600）。重启后先显示缓存，5 分钟内的缓存不再重复请求。
-- token 只在内存里用，不打印、不落盘；过期时不会自己刷新（避免把 Claude Code 登录挤掉），在终端跑一次 `claude` 就行。
+See your Claude plan usage in the macOS menu bar: the 7-day and 5-hour limits, when they reset, and where this week's usage went.
 
-## 构建与运行
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-en-dark.png">
+  <img src="docs/screenshot-en-light.png" width="740" alt="Menu bar icon styles and panel styles, with sample data">
+</picture>
+
+> [!IMPORTANT]
+> **Unofficial.** This project is not affiliated with or endorsed by Anthropic. "Claude" is a trademark of Anthropic.
+>
+> It reads the login that Claude Code stores on your Mac and calls non-public endpoints, which can change or stop working at any time. Anthropic's [documentation](https://code.claude.com/docs/en/legal-and-compliance) says subscription OAuth is intended for Claude Code and other native Anthropic apps. Read it and decide for yourself before using this app.
+
+## Features
+
+- Menu bar styles: rings + numbers, rings only, or colored C marks + numbers
+- Panel styles: bar cards or dual gauges
+- Orange normally, yellow near the limit, red when critical
+- English and Chinese, following the system language by default
+- Shows the last known data after a restart or when a refresh fails (marked with ⚠︎)
+
+## Install
+
+Requires macOS 13 or later (Apple silicon or Intel), and [Claude Code](https://code.claude.com/docs) signed in with a Claude subscription.
+
+1. Download the zip from [Releases](../../releases), unzip it, and move `Claude Usage.app` to Applications.
+2. Open it. The app is not notarized by Apple, so macOS may block it the first time. Go to System Settings → Privacy & Security and click **Open Anyway**.
+
+Or build it yourself (needs the Xcode command line tools):
 
 ```sh
-./build.sh             # 只打包到 build.noindex/Claude Usage.app
-./build.sh --install   # 打包并装到 /Applications，重启运行中的实例
+./build.sh --install
 ```
 
-App 图标由 `tools/make_icon.swift` 在构建时生成。光芒标志是自绘的，不是官方 logo。
+To start it at login, add it in System Settings → General → Login Items.
 
-开机自启：系统设置 → 通用 → 登录项，把 `/Applications/Claude Usage.app` 加进去。
+## Privacy
 
-开发时用模拟数据，不读钥匙串、不发请求：`CLAUDE_USAGE_MOCK=tools/mock/near-limit.json`。现有 `normal`（正常）、`near-limit`（黄 / 红）、`stale-429`（有旧数据但刷新失败）、`empty-429`（没有数据且失败）；`resets_at` 可以写成 `"+90m"` 表示 90 分钟后。
+- The access token is read from the Keychain (`Claude Code-credentials`), kept in memory, and sent only to `api.anthropic.com`. It is never logged or written to disk.
+- The app never refreshes the token, so it can't sign Claude Code out. If the token expires, run `claude` in a terminal.
+- It requests `/api/oauth/usage` every 5 minutes, and when you open the panel if the data is over a minute old. It requests `/api/oauth/profile` about once a day, and reads only the seat type from it.
+- The last usage result, plan and seat type are cached in `~/Library/Application Support/ClaudeUsageBar/usage-cache.json`, readable only by you.
+- No analytics, and no other servers.
 
-调试：`CLAUDE_USAGE_SNAPSHOT=/tmp/x "build.noindex/Claude Usage.app/Contents/MacOS/ClaudeUsageBar"` 会把面板渲染成 `/tmp/x-light.png`、`/tmp/x-dark.png`，并把菜单栏图标放大 4 倍渲染成 `/tmp/x-bar-light.png`、`/tmp/x-bar-dark.png` 后退出；加 `-languagePreference en`（或 `zh` / `system`）、`-barDisplayMode ringsOnly`（或 `ringsAndNumbers` / `coloredMarks`）、`-panelStyle gauges`（或 `bars`）可临时指定，不会写入设置。
+## Development
+
+```sh
+./build.sh             # build to build.noindex/
+./build.sh --install   # build, install to /Applications, restart
+./build.sh --package   # build a zip for other Macs
+```
+
+Everything is in `Sources/main.swift`. The version number is in `build.sh`.
+
+Use sample data to avoid the Keychain and the network. Add `CLAUDE_USAGE_SNAPSHOT` to render PNGs and quit:
+
+```sh
+CLAUDE_USAGE_MOCK=tools/mock/near-limit.json CLAUDE_USAGE_SNAPSHOT=/tmp/x \
+  "build.noindex/Claude Usage.app/Contents/MacOS/ClaudeUsageBar" \
+  -languagePreference en -barDisplayMode coloredMarks -panelStyle gauges
+```
+
+- Samples: `normal`, `near-limit`, `stale-429` (old data, refresh failed), `empty-429` (no data, refresh failed). `"+90m"` in `resets_at` means 90 minutes from now.
+- `-languagePreference`: `system`, `zh`, `en`
+- `-barDisplayMode`: `ringsAndNumbers`, `ringsOnly`, `coloredMarks`
+- `-panelStyle`: `bars`, `gauges`
+
+## License
+
+[MIT](LICENSE). The burst mark and app icon are original drawings, not Anthropic's logo.
