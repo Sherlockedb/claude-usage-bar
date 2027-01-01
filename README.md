@@ -1,13 +1,14 @@
 # claude-usage-bar
 
-在 macOS 菜单栏显示 Claude 套餐用量：用量环（外环本周、中心实心饼图 5 小时）+ 两行小字“5H / WK 百分比”，也可以切换成只显示圆环；悬停提示会说明外环和中心的含义。点开是 SwiftUI 弹出面板：各额度卡片（进度条、倒计时、重置时间）、本周额度去向（Claude Code / Chats 等）、超额用量开关。
+在 macOS 菜单栏显示 Claude 套餐用量：用量环（外环本周、中心实心饼图 5 小时）+ 两行小字“本周 / 5时 百分比”（英文界面为 7d / 5h），也可以切换成只显示圆环；悬停提示会说明外环和中心的含义。点开是 SwiftUI 弹出面板：各额度卡片（进度条、倒计时、重置时间）、本周额度去向（Claude Code / Chats 等）、超额用量开关。
 
 - 数据：读取 Claude Code 存在钥匙串里的登录信息（`Claude Code-credentials`），请求 `https://api.anthropic.com/api/oauth/usage`。这是非公开接口，字段可能随时变动。席位类型（Standard / Premium）另从 `https://api.anthropic.com/api/oauth/profile` 读取 `seat_tier`（同样非公开），只解析这一个字段，每天最多请求一次；取不到时只显示套餐名。
 - 每 5 分钟刷新一次，菜单里可以“立即刷新”（⌘R）。
 - 超过接口给的 warning / critical 阈值时，百分比显示为橙色 / 红色。
 - 设置（面板底部齿轮菜单，即时生效并记住选择）：
   - 语言：默认跟随系统（系统首选语言是中文就用中文，否则英文），可切换“跟随系统 / 中文 / English”。
-  - 菜单栏：“圆环 + 数字”（默认，两行小字 5H / WK）或“仅圆环”。仅圆环模式下最近一次刷新失败时，圆环旁会显示 ⚠︎。
+  - 菜单栏：“圆环 + 数字”（默认，两行小字 本周 / 5时）、“仅圆环”或“C 标记 + 数字”（两行 本周 / 5时，行首的 C 按用量显示橙 / 黄 / 红）。最近一次刷新失败时，图标旁会显示 ⚠︎。
+  - 面板：“横条卡片”（默认）或“双环仪表”（顶部为 本周 / 5 小时两个大圆环），其余布局相同。可以和菜单栏样式任意搭配。
 - token 只在内存里用，不打印、不落盘；过期时不会自己刷新（避免把 Claude Code 登录挤掉），在终端跑一次 `claude` 就行。
 
 ## 构建与运行
@@ -21,4 +22,4 @@ App 图标由 `tools/make_icon.swift` 在构建时生成。光芒标志是自绘
 
 开机自启：系统设置 → 通用 → 登录项，把 `/Applications/Claude Usage.app` 加进去。
 
-调试：`CLAUDE_USAGE_SNAPSHOT=/tmp/x "build.noindex/Claude Usage.app/Contents/MacOS/ClaudeUsageBar"` 会把面板渲染成 `/tmp/x-light.png`、`/tmp/x-dark.png`，并把菜单栏图标放大 4 倍渲染成 `/tmp/x-bar-light.png`、`/tmp/x-bar-dark.png` 后退出；加 `-languagePreference en`（或 `zh` / `system`）、`-barDisplayMode ringsOnly`（或 `ringsAndNumbers`）可临时指定，不会写入设置。
+调试：`CLAUDE_USAGE_SNAPSHOT=/tmp/x "build.noindex/Claude Usage.app/Contents/MacOS/ClaudeUsageBar"` 会把面板渲染成 `/tmp/x-light.png`、`/tmp/x-dark.png`，并把菜单栏图标放大 4 倍渲染成 `/tmp/x-bar-light.png`、`/tmp/x-bar-dark.png` 后退出；加 `-languagePreference en`（或 `zh` / `system`）、`-barDisplayMode ringsOnly`（或 `ringsAndNumbers` / `coloredMarks`）、`-panelStyle gauges`（或 `bars`）可临时指定，不会写入设置。

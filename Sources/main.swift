@@ -29,6 +29,13 @@ enum Palette {
     static let brand = NSColor(srgbRed: 0xD9 / 255, green: 0x77 / 255, blue: 0x57 / 255, alpha: 1)   // Claude 橙
     static let warning = NSColor(srgbRed: 0xE5 / 255, green: 0xA1 / 255, blue: 0x00 / 255, alpha: 1)
     static let critical = NSColor.systemRed
+
+    /// 双环仪表的卡片底色，深浅色各一套
+    static let gaugeCard = dynamic(light: NSColor(white: 1, alpha: 0.92), dark: NSColor(white: 1, alpha: 0.08))
+
+    private static func dynamic(light: NSColor, dark: NSColor) -> NSColor {
+        NSColor(name: nil) { $0.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light }
+    }
 }
 
 // MARK: - 数据模型（只解析需要的字段，其余忽略）
@@ -133,16 +140,22 @@ enum Lang {
     }
 }
 
-/// 菜单栏显示方式（外环本周、中心饼图 5 小时）：用量环 + 两行小字数字 / 只有用量环
-/// rawValue 沿用旧值 ringsAndNumbers，之前存过的设置直接对应到现在的“圆环 + 数字”
+/// 菜单栏样式：用量环 + 两行小字数字 / 只有用量环（外环本周、中心饼图 5 小时）/ 两行“彩色 C + 周期 + 百分比”
 enum BarDisplayMode: String, CaseIterable, Identifiable {
-    case ringsAndNumbers, ringsOnly
+    case ringsAndNumbers, ringsOnly, coloredMarks
+    var id: String { rawValue }
+}
+
+/// 面板用量区的样式：横条卡片 / 双环仪表，其余布局相同
+enum PanelStyle: String, CaseIterable, Identifiable {
+    case bars, gauges
     var id: String { rawValue }
 }
 
 final class AppSettings: ObservableObject {
     static let languageKey = "languagePreference"
     static let barModeKey = "barDisplayMode"
+    static let panelStyleKey = "panelStyle"
 
     @Published var languagePreference: LanguagePreference {
         didSet {
@@ -156,6 +169,9 @@ final class AppSettings: ObservableObject {
             onChange?()
         }
     }
+    @Published var panelStyle: PanelStyle {
+        didSet { UserDefaults.standard.set(panelStyle.rawValue, forKey: Self.panelStyleKey) }   // 面板靠 @Published 更新，菜单栏不受影响
+    }
     var onChange: (() -> Void)?
     private var localeObserver: NSObjectProtocol?
 
@@ -164,6 +180,7 @@ final class AppSettings: ObservableObject {
         let defaults = UserDefaults.standard
         languagePreference = defaults.string(forKey: Self.languageKey).flatMap(LanguagePreference.init(rawValue:)) ?? .system
         barMode = defaults.string(forKey: Self.barModeKey).flatMap(BarDisplayMode.init(rawValue:)) ?? .ringsAndNumbers
+        panelStyle = defaults.string(forKey: Self.panelStyleKey).flatMap(PanelStyle.init(rawValue:)) ?? .bars
         // 系统语言/地区变化时，“跟随系统”模式需要重绘
         localeObserver = NotificationCenter.default.addObserver(
             forName: NSLocale.currentLocaleDidChangeNotification, object: nil, queue: .main
@@ -197,10 +214,11 @@ struct Strings {
 
     var appTitle: String { t("Claude 用量", "Claude Usage") }
     var refreshHelp: String { t("立即刷新（⌘R）", "Refresh now (⌘R)") }
-    var fiveHourSession: String { t("5 小时会话", "5-hour session") }
-    var weekAllModels: String { t("本周 · 全部模型", "This week · All models") }
-    var weekOpus: String { t("本周 · Opus", "This week · Opus") }
-    var weekSonnet: String { t("本周 · Sonnet", "This week · Sonnet") }
+    var periodWeek: String { t("本周", "7 days") }
+    var periodFiveHour: String { t("5 小时", "5 hours") }
+    var weekAllModels: String { t("本周 · 全部模型", "7 days · All models") }
+    var weekOpus: String { t("本周 · Opus", "7 days · Opus") }
+    var weekSonnet: String { t("本周 · Sonnet", "7 days · Sonnet") }
     var weeklyBreakdown: String { t("本周额度去向", "Where this week's usage went") }
     var extraUsage: String { t("超额用量", "Extra usage") }
     var enabled: String { t("已开启", "On") }
@@ -215,12 +233,24 @@ struct Strings {
         switch m {
         case .ringsAndNumbers: return t("圆环 + 数字", "Rings + numbers")
         case .ringsOnly: return t("仅圆环", "Rings only")
+        case .coloredMarks: return t("C 标记 + 数字", "C marks + numbers")
         }
     }
-    /// 菜单栏悬停提示：说明两个圆环分别代表什么，极简模式下靠它认读
-    func barTooltip(fiveHour: String, week: String) -> String {
-        t("Claude 套餐用量\n外环 · 本周 \(week)\n中心 · 5 小时 \(fiveHour)",
-          "Claude plan usage\nOuter ring · This week \(week)\nCenter · 5-hour \(fiveHour)")
+    var panelStyleSection: String { t("面板", "Panel") }
+    func panelStyleName(_ p: PanelStyle) -> String {
+        switch p {
+        case .bars: return t("横条卡片", "Bar cards")
+        case .gauges: return t("双环仪表", "Dual gauges")
+        }
+    }
+    /// 菜单栏悬停提示：圆环样式下说明两个圆环分别代表什么，极简模式下靠它认读
+    func barTooltip(fiveHour: String, week: String, mode: BarDisplayMode) -> String {
+        if mode == .coloredMarks {
+            return t("Claude 套餐用量\n本周 \(week)\n5 小时 \(fiveHour)",
+                     "Claude plan usage\n7 days \(week)\n5 hours \(fiveHour)")
+        }
+        return t("Claude 套餐用量\n外环 · 本周 \(week)\n中心 · 5 小时 \(fiveHour)",
+          "Claude plan usage\nOuter ring · 7 days \(week)\nCenter · 5 hours \(fiveHour)")
     }
 
     /// 语言选项名：具体语言始终用其本身的写法，方便看不懂当前语言的人找到自己的
@@ -232,9 +262,13 @@ struct Strings {
         }
     }
 
-    // 菜单栏两行小字的标签：字号只有 9pt，保持简短
-    var compactFiveHour: String { t("5小时", "5H") }
-    var compactWeek: String { t("本周", "WK") }
+    // 菜单栏的周期标签，各样式共用，保持简短；统一本周在上、5 小时在下
+    var barWeekLabel: String { t("本周", "7d") }
+    var barFiveHourLabel: String { t("5时", "5h") }
+
+    // “双环仪表”面板
+    func remaining(_ percent: String) -> String { t("剩余 \(percent)", "\(percent) left") }
+    func resets(at: String) -> String { t("\(at) 重置", "Resets \(at)") }
 
     // 倒计时与重置时间
     var resetUnknown: String { t("重置时间未知", "Reset time unknown") }
@@ -497,9 +531,18 @@ enum Fmt {
 
     static func resetText(_ raw: String?, now: Date, _ s: Strings) -> String {
         guard let date = parse(raw) else { return s.resetUnknown }
+        return s.resets(in: countdown(to: date, now: now, s), at: resetMoment(date, now: now, s))
+    }
+
+    /// 只有重置时刻、不带倒计时，给宽度有限的双环仪表用
+    static func shortResetText(_ raw: String?, now: Date, _ s: Strings) -> String {
+        guard let date = parse(raw) else { return s.resetUnknown }
+        return s.resets(at: resetMoment(date, now: now, s))
+    }
+
+    private static func resetMoment(_ date: Date, now: Date, _ s: Strings) -> String {
         let sameDay = Calendar.current.isDate(date, inSameDayAs: now)
-        let at = sameDay ? s.today(timeOnly.string(from: date)) : dayAndTime(s).string(from: date)
-        return s.resets(in: countdown(to: date, now: now, s), at: at)
+        return sameDay ? s.today(timeOnly.string(from: date)) : dayAndTime(s).string(from: date)
     }
 
     static func time(_ d: Date) -> String { timeOnly.string(from: d) }
@@ -625,6 +668,64 @@ struct FooterButton: View {
     }
 }
 
+// MARK: 双环仪表样式的组件
+
+enum GaugeStyle {
+    static let cardRadius: CGFloat = 12
+    static let cardPadding: CGFloat = 14
+    static let diameter: CGFloat = 88
+    static let stroke: CGFloat = 9
+    static let percentMinScale: CGFloat = 0.65   // 环内放不下（如 100%）时最多缩到这个比例
+    static let percentMaxWidth: CGFloat = 54
+    static let trackOpacity = 0.1
+}
+
+/// 一个大圆环：环内百分比与剩余量，环下周期名与重置时间
+struct GaugeView: View {
+    let title: String
+    let window: UsageWindow?
+    let severity: Severity
+    let now: Date
+    let strings: Strings
+
+    var body: some View {
+        let used = min(max(window?.utilization ?? 0, 0), 100)
+        VStack(spacing: 5) {
+            ZStack {
+                Circle().inset(by: GaugeStyle.stroke / 2)
+                    .stroke(Color.primary.opacity(GaugeStyle.trackOpacity), lineWidth: GaugeStyle.stroke)
+                if used > 0 {   // 0% 时不画，避免圆头端点留下一个点
+                    Circle().inset(by: GaugeStyle.stroke / 2)
+                        .trim(from: 0, to: used / 100)
+                        .stroke(severity.color, style: StrokeStyle(lineWidth: GaugeStyle.stroke, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                }
+                VStack(spacing: 1) {
+                    Text(Fmt.percent(window?.utilization))
+                        .font(.system(size: 22, weight: .semibold, design: .rounded)).monospacedDigit()
+                        .lineLimit(1).minimumScaleFactor(GaugeStyle.percentMinScale)
+                    if window?.utilization != nil {
+                        Text(strings.remaining(Fmt.percent(100 - used.rounded())))
+                            .font(.system(size: 10)).foregroundStyle(.secondary)
+                            .lineLimit(1).minimumScaleFactor(GaugeStyle.percentMinScale)
+                    }
+                }
+                .frame(maxWidth: GaugeStyle.percentMaxWidth)
+            }
+            .frame(width: GaugeStyle.diameter, height: GaugeStyle.diameter)
+            .padding(.bottom, 5)
+            Text(title).font(.system(size: 12, weight: .medium))
+            if let window = window, window.utilization != nil {
+                Text(Fmt.shortResetText(window.resetsAt, now: now, strings))
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                    .help(Fmt.resetText(window.resetsAt, now: now, strings))
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+}
+
 struct PopoverView: View {
     @ObservedObject var store: UsageStore
     @ObservedObject var settings: AppSettings
@@ -687,20 +788,38 @@ struct PopoverView: View {
         .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: Palette.warning).opacity(0.12)))
     }
 
+    /// 没有这项额度时不显示
+    @ViewBuilder
+    private func limitCard(_ title: String, icon: String, _ window: UsageWindow?, now: Date, _ s: Strings) -> some View {
+        if let w = window, w.utilization != nil {
+            LimitCard(title: title, icon: icon, window: w, severity: store.severity(w.utilization), now: now, strings: s)
+        }
+    }
+
+    private func gaugeCard(_ usage: UsageResponse, now: Date, _ s: Strings) -> some View {
+        HStack(spacing: 0) {
+            GaugeView(title: s.periodWeek, window: usage.sevenDay,
+                      severity: store.severity(usage.sevenDay?.utilization), now: now, strings: s)
+            Divider().padding(.vertical, 6)
+            GaugeView(title: s.periodFiveHour, window: usage.fiveHour,
+                      severity: store.severity(usage.fiveHour?.utilization), now: now, strings: s)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.vertical, GaugeStyle.cardPadding)
+        .background(RoundedRectangle(cornerRadius: GaugeStyle.cardRadius, style: .continuous)
+            .fill(Color(nsColor: Palette.gaugeCard)))
+    }
+
     @ViewBuilder
     private func content(_ usage: UsageResponse, now: Date, _ s: Strings) -> some View {
-        if let w = usage.fiveHour, w.utilization != nil {
-            LimitCard(title: s.fiveHourSession, icon: "clock", window: w, severity: store.severity(w.utilization), now: now, strings: s)
+        if settings.panelStyle == .gauges {
+            gaugeCard(usage, now: now, s)
+        } else {
+            limitCard(s.weekAllModels, icon: "calendar", usage.sevenDay, now: now, s)
+            limitCard(s.periodFiveHour, icon: "clock", usage.fiveHour, now: now, s)
         }
-        if let w = usage.sevenDay, w.utilization != nil {
-            LimitCard(title: s.weekAllModels, icon: "calendar", window: w, severity: store.severity(w.utilization), now: now, strings: s)
-        }
-        if let w = usage.sevenDayOpus, w.utilization != nil {
-            LimitCard(title: s.weekOpus, icon: "sparkles", window: w, severity: store.severity(w.utilization), now: now, strings: s)
-        }
-        if let w = usage.sevenDaySonnet, w.utilization != nil {
-            LimitCard(title: s.weekSonnet, icon: "sparkle", window: w, severity: store.severity(w.utilization), now: now, strings: s)
-        }
+        limitCard(s.weekOpus, icon: "sparkles", usage.sevenDayOpus, now: now, s)
+        limitCard(s.weekSonnet, icon: "sparkle", usage.sevenDaySonnet, now: now, s)
         if let rows = usage.sevenDayBreakdown?.rows, !rows.isEmpty {
             VStack(alignment: .leading, spacing: 7) {
                 Text(s.weeklyBreakdown)
@@ -744,7 +863,8 @@ struct PopoverView: View {
             FooterButton(title: s.quit, icon: "power", action: quit)
         }
     }
-    /// 设置菜单：语言、菜单栏样式；选择即时生效并持久化
+
+    /// 设置菜单：语言、菜单栏样式、面板样式；选择即时生效并持久化
     private func settingsMenu(_ s: Strings) -> some View {
         Menu {
             Section(s.languageSection) {
@@ -759,6 +879,14 @@ struct PopoverView: View {
                 Picker(selection: $settings.barMode) {
                     ForEach(BarDisplayMode.allCases) { mode in
                         Text(s.barModeName(mode)).tag(mode)
+                    }
+                } label: { EmptyView() }
+                .pickerStyle(.inline)
+            }
+            Section(s.panelStyleSection) {
+                Picker(selection: $settings.panelStyle) {
+                    ForEach(PanelStyle.allCases) { style in
+                        Text(s.panelStyleName(style)).tag(style)
                     }
                 } label: { EmptyView() }
                 .pickerStyle(.inline)
@@ -798,6 +926,17 @@ enum BarStyle {
     static let compactLabelValueGap: CGFloat = 3
     static let compactTopBaselineY: CGFloat = 10.5
     static let compactBottomBaselineY: CGFloat = 0.5
+    // C 标记模式：两行“彩色 C + 周期 + 百分比”
+    static let markText = "C"
+    static let markFont = NSFont.systemFont(ofSize: 10.5, weight: .bold)
+    static let markValueFont = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .semibold)
+    static let markLabelFont = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .medium)
+    static let markValueSample = "88%"            // 百分比列的最小宽度，避免位数变化时图标抖动
+    static let markValueGap: CGFloat = 4
+    static let markLabelGap: CGFloat = 3
+    static let markBadgeGap: CGFloat = 4
+    static let markTopBaselineY: CGFloat = 10.5
+    static let markBottomBaselineY: CGFloat = 0
 }
 
 enum MenuBarImage {
@@ -876,6 +1015,47 @@ enum MenuBarImage {
                     label.draw(at: NSPoint(x: x + (width - label.size().width) / 2, y: BarStyle.labelBaselineY))
                 }
                 x += width + BarStyle.columnGap
+            }
+            return true
+        }
+        image.isTemplate = false
+        return image
+    }
+
+    /// C 标记模式的一行；severity 为 nil 表示暂无数据，C 画成灰色
+    struct MarkLine {
+        let value: String
+        let label: String
+        let severity: Severity?
+    }
+
+    /// 两行“彩色 C + 周期 + 百分比”，颜色只用在 C 上；badge 是数据过期时的警示符号
+    static func makeMarks(top: MarkLine, bottom: MarkLine, badge: String?) -> NSImage {
+        func text(_ string: String, _ font: NSFont, _ color: NSColor) -> NSAttributedString {
+            NSAttributedString(string: string, attributes: [.font: font, .foregroundColor: color])
+        }
+        func width(_ strings: [String], _ font: NSFont) -> CGFloat {
+            ceil(strings.map { text($0, font, .labelColor).size().width }.max() ?? 0)
+        }
+        let labelX = BarStyle.sidePadding + width([BarStyle.markText], BarStyle.markFont) + BarStyle.markLabelGap
+        let valueX = labelX + width([top.label, bottom.label], BarStyle.markLabelFont) + BarStyle.markValueGap
+        let valueRight = valueX + width([BarStyle.markValueSample, top.value, bottom.value], BarStyle.markValueFont)
+        let badgeX = valueRight + BarStyle.markBadgeGap
+        let contentRight = badge.map { badgeX + width([$0], BarStyle.valueFont) } ?? valueRight
+        // C 比数字大一号，按下行高度差平移，让两者基线对齐
+        let markOffsetY = BarStyle.markFont.descender - BarStyle.markValueFont.descender
+
+        let image = NSImage(size: NSSize(width: contentRight + BarStyle.sidePadding, height: BarStyle.height), flipped: false) { _ in
+            for (line, y) in [(top, BarStyle.markTopBaselineY), (bottom, BarStyle.markBottomBaselineY)] {
+                let labelColor = NSColor.labelColor.withAlphaComponent(BarStyle.labelAlpha)
+                text(BarStyle.markText, BarStyle.markFont, line.severity?.nsColor ?? labelColor)
+                    .draw(at: NSPoint(x: BarStyle.sidePadding, y: y + markOffsetY))
+                let value = text(line.value, BarStyle.markValueFont, .labelColor)
+                value.draw(at: NSPoint(x: valueRight - value.size().width, y: y))
+                text(line.label, BarStyle.markLabelFont, labelColor).draw(at: NSPoint(x: labelX, y: y))
+            }
+            if let badge = badge {
+                text(badge, BarStyle.valueFont, Palette.warning).draw(at: NSPoint(x: badgeX, y: BarStyle.centeredValueBaselineY))
             }
             return true
         }
@@ -977,32 +1157,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let s = settings.strings
         let fiveHour = store.usage?.fiveHour?.utilization
         let week = store.usage?.sevenDay?.utilization
+        let stale = store.lastError != nil
+        var tooltip = s.barTooltip(fiveHour: Fmt.percent(fiveHour), week: Fmt.percent(week), mode: settings.barMode)
+        if let err = store.lastError { tooltip += "\n⚠︎ " + s.describe(err) }
+        button.toolTip = tooltip
+
+        if settings.barMode == .coloredMarks {
+            button.image = MenuBarImage.makeMarks(
+                top: .init(value: Fmt.percent(week), label: s.barWeekLabel, severity: week.map { store.severity($0) }),
+                bottom: .init(value: Fmt.percent(fiveHour), label: s.barFiveHourLabel, severity: fiveHour.map { store.severity($0) }),
+                badge: stale ? "⚠︎" : nil)
+            return
+        }
+
         let rings = MenuBarImage.Rings(week: week, weekSeverity: store.severity(week),
                                        fiveHour: fiveHour, fiveHourSeverity: store.severity(fiveHour))
-        let stale = store.lastError != nil
         let columns: [MenuBarImage.Column]
         var compactLines: [MenuBarImage.CompactLine] = []
         // 数据过期（最近一次刷新失败）时的提示列
         let staleBadge: [MenuBarImage.Column] = stale ? [.init(value: "⚠︎", label: "", severity: .warning)] : []
         if store.usage == nil {
-            // 还没有任何数据：两种模式都显示状态，保证出错时能看见
+            // 还没有任何数据：两种圆环模式都显示状态，保证出错时能看见
             columns = [.init(value: stale ? "⚠︎" : "…", label: "CLAUDE", severity: nil)]
         } else {
             switch settings.barMode {
             case .ringsAndNumbers:
                 compactLines = [
-                    .init(label: s.compactFiveHour, value: Fmt.percent(fiveHour), severity: store.severity(fiveHour)),
-                    .init(label: s.compactWeek, value: Fmt.percent(week), severity: store.severity(week)),
+                    .init(label: s.barWeekLabel, value: Fmt.percent(week), severity: store.severity(week)),
+                    .init(label: s.barFiveHourLabel, value: Fmt.percent(fiveHour), severity: store.severity(fiveHour)),
                 ]
                 columns = staleBadge
-            case .ringsOnly:
+            case .ringsOnly, .coloredMarks:   // coloredMarks 已在上面返回
                 columns = staleBadge
             }
         }
         button.image = MenuBarImage.make(rings: rings, compactLines: compactLines, columns: columns)
-        var tooltip = s.barTooltip(fiveHour: Fmt.percent(fiveHour), week: Fmt.percent(week))
-        if let err = store.lastError { tooltip += "\n⚠︎ " + s.describe(err) }
-        button.toolTip = tooltip
     }
 
     /// 调试用：设置环境变量 CLAUDE_USAGE_SNAPSHOT=<png 路径> 启动时，把面板和菜单栏图标渲染成图片后退出
